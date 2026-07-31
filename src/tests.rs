@@ -1,7 +1,7 @@
 use rsomics_bamio::raw::{FLAG_DUPLICATE, RawRecord};
 
 use crate::cigar::{DELETION, HARD_CLIP, INSERTION, MATCH, PADDING, REFERENCE_SKIP, SOFT_CLIP};
-use crate::{FlagFilter, PileupEngine, PileupError, PileupOptions, RecordFilter};
+use crate::{BaqOptions, FlagFilter, PileupEngine, PileupError, PileupOptions, RecordFilter};
 
 const PROPER_PAIR: u16 = 0x3;
 
@@ -182,6 +182,85 @@ fn zero_reference_span_emits_no_column() {
     )
     .unwrap();
     assert!(columns.is_empty());
+}
+
+#[test]
+fn full_baq_prepares_each_record_once_before_column_access() {
+    let reference = b"CGTCTACTACG";
+    let record = raw_record(0, &[(MATCH, 11)], b"CGTCTCCTACG", &[40; 11]);
+    let mut engine = PileupEngine::new([reference.len() as u64], PileupOptions::default());
+    engine.push(record).unwrap();
+    engine.finish().unwrap();
+    let mut fetches = 0;
+    let mut qualities = Vec::new();
+
+    engine
+        .drain_with(|context| {
+            context.apply_full_baq(
+                500,
+                BaqOptions {
+                    adjust_qualities: true,
+                    extended: true,
+                    redo: false,
+                },
+                |_, range, buffer| {
+                    fetches += 1;
+                    buffer.extend_from_slice(&reference[range]);
+                    Ok::<_, PileupError>(())
+                },
+            )?;
+            let column = context.column();
+            let entry = column.entries().next().unwrap();
+            qualities.push(entry.record().quality_scores()[entry.projection().qpos]);
+            Ok::<_, PileupError>(())
+        })
+        .unwrap();
+
+    assert_eq!(fetches, 1);
+    assert_eq!(qualities, [36, 40, 40, 40, 40, 40, 40, 40, 40, 40, 36]);
+}
+
+#[test]
+fn prepared_column_remains_pending_after_callback_error() {
+    let reference = b"CGTCTACTACG";
+    let record = raw_record(0, &[(MATCH, 11)], b"CGTCTCCTACG", &[40; 11]);
+    let mut engine = PileupEngine::new([reference.len() as u64], PileupOptions::default());
+    engine.push(record).unwrap();
+    engine.finish().unwrap();
+    let mut fetches = 0;
+    let options = BaqOptions {
+        adjust_qualities: true,
+        extended: true,
+        redo: false,
+    };
+
+    let error = engine
+        .drain_with(|context| {
+            context.apply_full_baq(500, options, |_, range, buffer| {
+                fetches += 1;
+                buffer.extend_from_slice(&reference[range]);
+                Ok::<_, PileupError>(())
+            })?;
+            Err(PileupError::Finished)
+        })
+        .unwrap_err();
+    assert_eq!(error, PileupError::Finished);
+
+    let mut positions = Vec::new();
+    engine
+        .drain_with(|context| {
+            context.apply_full_baq(500, options, |_, range, buffer| {
+                fetches += 1;
+                buffer.extend_from_slice(&reference[range]);
+                Ok::<_, PileupError>(())
+            })?;
+            positions.push(context.column().position());
+            Ok::<_, PileupError>(())
+        })
+        .unwrap();
+
+    assert_eq!(fetches, 1);
+    assert_eq!(positions, (0..11).collect::<Vec<_>>());
 }
 
 #[test]

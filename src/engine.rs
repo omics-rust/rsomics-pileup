@@ -1,8 +1,10 @@
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
+use std::ops::Range;
 
 use rsomics_bamio::raw::RawRecord;
 
+use crate::baq::{BaqOptions, BaqRealigner};
 use crate::cigar::{
     CigarState, PileupRead, REFERENCE_SKIP, SOFT_CLIP, consumes_query, consumes_reference, resolve,
 };
@@ -77,6 +79,7 @@ pub(crate) struct Node {
     pub(crate) end: i64,
     pub(crate) cigar: Vec<(u8, i64)>,
     pub(crate) state: CigarState,
+    baq_done: bool,
 }
 
 struct ValidatedRecord {
@@ -165,6 +168,92 @@ impl Column<'_> {
     }
 }
 
+pub struct ColumnContext<'a> {
+    reference_lengths: &'a [u64],
+    reference_id: i32,
+    position: i64,
+    nodes: &'a mut [Node],
+    node_indices: &'a [usize],
+    projections: &'a [PileupRead],
+    baq: &'a mut BaqRealigner,
+    baq_reference: &'a mut Vec<u8>,
+}
+
+impl ColumnContext<'_> {
+    /// Borrow the current column after any requested record preparation.
+    pub fn column(&self) -> Column<'_> {
+        Column {
+            reference_id: self.reference_id,
+            position: self.position,
+            nodes: self.nodes,
+            node_indices: self.node_indices,
+            projections: self.projections,
+        }
+    }
+
+    /// Apply BAQ once to each active record, fetching only the required
+    /// reference slices.
+    pub fn apply_full_baq<E>(
+        &mut self,
+        maximum_read_len: usize,
+        options: BaqOptions,
+        mut fetch_reference: impl FnMut(i32, Range<usize>, &mut Vec<u8>) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E>
+    where
+        E: From<PileupError>,
+    {
+        let reference_index = usize::try_from(self.reference_id).expect("validated reference ID");
+        let reference_length = self.reference_lengths[reference_index];
+        for &index in self.node_indices {
+            let node = &mut self.nodes[index];
+            let reference_len = usize::try_from(reference_length)
+                .map_err(|_| E::from(reference_too_long_for_baq(&node.record, reference_length)))?;
+            if node.baq_done {
+                continue;
+            }
+            if node.record.sequence_len() > maximum_read_len {
+                node.baq_done = true;
+                continue;
+            }
+            match BaqRealigner::reference_range(&node.record, reference_len).map_err(E::from)? {
+                Some(range) => {
+                    self.baq_reference.clear();
+                    fetch_reference(node.reference_id, range.clone(), self.baq_reference)?;
+                    if self.baq_reference.len() != range.len() {
+                        return Err(E::from(invalid_baq_reference(
+                            &node.record,
+                            range.len(),
+                            self.baq_reference.len(),
+                        )));
+                    }
+                    self.baq
+                        .realign_with_reference_slice(
+                            &mut node.record,
+                            range.start,
+                            self.baq_reference,
+                            reference_len,
+                            options,
+                        )
+                        .map_err(E::from)?;
+                }
+                None => {
+                    self.baq
+                        .realign_with_reference_slice(
+                            &mut node.record,
+                            0,
+                            &[],
+                            reference_len,
+                            options,
+                        )
+                        .map_err(E::from)?;
+                }
+            }
+            node.baq_done = true;
+        }
+        Ok(())
+    }
+}
+
 /// A fallible pileup engine over a validated coordinate-sorted BAM stream.
 pub struct PileupEngine {
     reference_lengths: Vec<u64>,
@@ -177,6 +266,8 @@ pub struct PileupEngine {
     source_depths: HashMap<u32, SourceDepth>,
     column_indices: Vec<usize>,
     column_projections: Vec<PileupRead>,
+    baq: BaqRealigner,
+    baq_reference: Vec<u8>,
 }
 
 impl PileupEngine {
@@ -192,6 +283,8 @@ impl PileupEngine {
             source_depths: HashMap::new(),
             column_indices: Vec::new(),
             column_projections: Vec::new(),
+            baq: BaqRealigner::default(),
+            baq_reference: Vec::new(),
         }
     }
 
@@ -258,6 +351,7 @@ impl PileupEngine {
             end,
             cigar,
             state: CigarState::default(),
+            baq_done: false,
         });
         if self.options.adjust_overlaps {
             self.push_overlap(index);
@@ -286,15 +380,27 @@ impl PileupEngine {
         &mut self,
         mut emit: impl FnMut(&Column<'_>) -> std::result::Result<(), E>,
     ) -> std::result::Result<(), E> {
+        self.drain_with(|context| emit(&context.column()))
+    }
+
+    /// Emit safe columns through a context that can prepare active records
+    /// before exposing them as a read-only column.
+    pub fn drain_with<E>(
+        &mut self,
+        mut emit: impl FnMut(&mut ColumnContext<'_>) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E> {
         while let Some((reference_id, position)) = self.step() {
-            let column = Column {
+            let mut context = ColumnContext {
+                reference_lengths: &self.reference_lengths,
                 reference_id,
                 position,
-                nodes: &self.nodes,
+                nodes: &mut self.nodes,
                 node_indices: &self.column_indices,
                 projections: &self.column_projections,
+                baq: &mut self.baq,
+                baq_reference: &mut self.baq_reference,
             };
-            emit(&column)?;
+            emit(&mut context)?;
             self.advance_cursor();
         }
         Ok(())
@@ -647,5 +753,19 @@ fn invalid(record: &RawRecord, reason: impl Into<String>) -> PileupError {
     PileupError::InvalidRecord {
         name: String::from_utf8_lossy(record.name()).into_owned(),
         reason: reason.into(),
+    }
+}
+
+fn invalid_baq_reference(record: &RawRecord, expected: usize, actual: usize) -> PileupError {
+    PileupError::InvalidBaq {
+        name: String::from_utf8_lossy(record.name()).into_owned(),
+        reason: format!("BAQ reference fetch returned {actual} bases instead of {expected}"),
+    }
+}
+
+fn reference_too_long_for_baq(record: &RawRecord, length: u64) -> PileupError {
+    PileupError::InvalidBaq {
+        name: String::from_utf8_lossy(record.name()).into_owned(),
+        reason: format!("reference length {length} exceeds the platform address space"),
     }
 }

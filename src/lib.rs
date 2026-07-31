@@ -11,5 +11,7 @@ mod tests;
 
 pub use baq::{BaqOptions, BaqOutcome, BaqRealigner};
 pub use cigar::PileupRead;
-pub use engine::{Column, ColumnEntry, FlagFilter, PileupEngine, PileupOptions, RecordFilter};
+pub use engine::{
+    Column, ColumnContext, ColumnEntry, FlagFilter, PileupEngine, PileupOptions, RecordFilter,
+};
 pub use error::{PileupError, Result};

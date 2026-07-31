@@ -18,9 +18,10 @@ validation and advance the sorted input watermark. The engine can apply the
 HTSlib overlapping-mate quality adjustment. Its reusable BAQ realigner
 calculates standard or extended per-base alignment qualities, converts existing
 `BQ` and `ZQ` tags, and can either store the adjustment or apply it to base
-qualities. Product consumers decide when realignment is triggered. Emitted
-columns borrow the active record arena and reuse projection buffers instead of
-allocating a second record vector at every position.
+qualities. A column-preparation callback lets product consumers trigger BAQ
+after the pileup engine has accepted and overlap-adjusted the active records.
+Emitted columns borrow the active record arena and reuse projection buffers
+instead of allocating a second record vector at every position.
 
 ```rust
 use rsomics_pileup::{PileupEngine, PileupOptions};
