@@ -1,28 +1,58 @@
 # rsomics-pileup
 
-Coordinate-sorted BAM pileup engine. Layer A primitive: given a stream of
-coordinate-sorted records it yields one column per covered reference position,
-each carrying the reads overlapping that position with their CIGAR-resolved
-per-read state (`qpos`, `is_del`, `is_refskip`, `indel`, `is_head`, `is_tail`)
-and overlapping-mate quality removal applied. This is the exact state
-`samtools mpileup` and `samtools consensus` consume, so both tools build on this
-one engine rather than each re-deriving the pileup (B never depends on B).
+Validated, low-allocation pileup columns shared by alignment-oriented rsomics
+products.
 
-## Origin
+The engine accepts owned, structurally validated
+`rsomics_bamio::raw::RawRecord` values and the reference lengths from their
+header. Before a mapped record can affect a column, it checks:
 
-This crate is a port of htslib's pileup engine. htslib is MIT-licensed, so its
-source was read and the algorithm reproduced directly:
+- reference ID and alignment coordinates;
+- coordinate order across reference sequences and positions;
+- CIGAR operation kinds, lengths, query span, reference span, and reference
+  bounds;
+- BAM `CG:B,I` long-CIGAR replacement and its placeholder span.
 
-- `bam_plp_push` / `bam_plp64_next` — the active-read buffer and emit cursor.
-- `resolve_cigar2` — per-read `qpos` / `is_del` / `indel` / `is_head` / `is_tail`
-  with the deletion/insertion/pad look-ahead.
-- `overlap_push` / `tweak_overlap_quality` / `cigar_iref2iseq_*` — overlapping
-  proper-pair quality removal, including the `__ac_X31_hash_string` /
-  `__ac_Wang_hash` name-hash keeper selection, reproduced bit-for-bit.
+Filtering is explicit product policy, but filtered mapped records still pass
+validation and advance the sorted input watermark. The engine can apply the
+HTSlib overlapping-mate quality adjustment. Emitted columns borrow the active
+record arena and reuse projection buffers instead of allocating a second
+record vector at every position.
 
-Records are read via `rsomics-bamio`'s `RawRecord` (no decode of seq/cigar/qual
-into noodles types); each buffered read caches its decoded CIGAR once so the
-per-position walk is O(1) amortised.
+```rust
+use rsomics_pileup::{PileupEngine, PileupOptions};
 
-License: MIT OR Apache-2.0.
-Upstream credit: [htslib](https://github.com/samtools/htslib) (MIT/Expat).
+let mut engine = PileupEngine::new(reference_lengths, PileupOptions::default());
+for record in records {
+    engine.push(record)?;
+    engine.drain(|column| {
+        for entry in column.entries() {
+            consume(entry.record(), entry.projection());
+        }
+        Ok::<_, ConsumerError>(())
+    })?;
+}
+engine.finish()?;
+engine.drain(consume_column)?;
+```
+
+`rsomics-bam`, `rsomics-call`, and `rsomics-methyl` are the named consumers.
+Their format, calling, methylation, and CLI policies remain outside this
+foundation.
+
+## Current gate
+
+The 0.2 API is under consumer integration and is not ready for publication.
+Its unit suite covers complex CIGAR projection, all four FLAG predicate forms,
+sortedness, invalid coordinates and spans, long CIGAR, zero-reference-span
+records, and overlap adjustment. A live test compares text reconstructed from
+the public column API byte-for-byte with samtools 1.24 for matches,
+insertions, deletions, skips, padding, clipping, strand, head and tail markers,
+and matching, mismatching, insertion-bearing, and deletion-bearing overlapping
+mates.
+
+BAQ, representative deep-coverage performance, and two product-side contract
+tests remain release gates.
+
+The projection and overlap behavior follows HTSlib 1.24 `bam_plp`, licensed
+under MIT/Expat. This crate is licensed under MIT OR Apache-2.0.

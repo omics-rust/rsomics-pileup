@@ -2,387 +2,584 @@ use std::collections::HashMap;
 
 use rsomics_bamio::raw::RawRecord;
 
-use crate::cigar::PileupRead;
 use crate::cigar::{
-    CigarState, FLAG_MATE_UNMAPPED, FLAG_PAIRED, FLAG_PROPER_PAIR, FLAG_UNMAPPED, consumes_ref,
-    resolve_cigar2,
+    CigarState, PileupRead, REFERENCE_SKIP, SOFT_CLIP, consumes_query, consumes_reference, resolve,
 };
-use crate::overlap::tweak_overlap_quality;
+use crate::error::{PileupError, Result};
+use crate::overlap::adjust_overlap_qualities;
 
-/// A buffered read in the engine's active set.
+const FLAG_PAIRED: u16 = 0x1;
+const FLAG_PROPER_PAIR: u16 = 0x2;
+const FLAG_UNMAPPED: u16 = 0x4;
+const FLAG_MATE_UNMAPPED: u16 = 0x8;
+
+/// Generic FLAG predicates applied after stream validation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FlagFilter {
+    pub skip_all_set: u16,
+    pub skip_any_set: u16,
+    pub skip_all_unset: u16,
+    pub skip_any_unset: u16,
+}
+
+impl FlagFilter {
+    fn rejects(self, flags: u16) -> bool {
+        (self.skip_all_set != 0 && flags & self.skip_all_set == self.skip_all_set)
+            || (self.skip_any_set != 0 && flags & self.skip_any_set != 0)
+            || (self.skip_all_unset != 0 && flags & self.skip_all_unset == 0)
+            || (self.skip_any_unset != 0 && flags & self.skip_any_unset != self.skip_any_unset)
+    }
+}
+
+/// Record-level selection shared by pileup consumers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RecordFilter {
+    pub flags: FlagFilter,
+    pub minimum_mapping_quality: u8,
+    pub include_anomalous_pairs: bool,
+}
+
+impl Default for RecordFilter {
+    fn default() -> Self {
+        Self {
+            flags: FlagFilter::default(),
+            minimum_mapping_quality: 0,
+            include_anomalous_pairs: true,
+        }
+    }
+}
+
+impl RecordFilter {
+    fn rejects(self, record: &RawRecord) -> bool {
+        let flags = record.flags();
+        self.flags.rejects(flags)
+            || record.mapping_quality() < self.minimum_mapping_quality
+            || (!self.include_anomalous_pairs
+                && flags & FLAG_PAIRED != 0
+                && flags & FLAG_PROPER_PAIR == 0)
+    }
+}
+
+/// Pileup behavior that is independent of a product's output policy.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PileupOptions {
+    pub filter: RecordFilter,
+    pub adjust_overlaps: bool,
+}
+
 pub(crate) struct Node {
-    pub(crate) rec: RawRecord,
-    pub(crate) tid: i32,
-    /// 0-based alignment start (htslib `lbnode_t::beg`).
-    pub(crate) beg: i64,
-    /// Exclusive reference end (htslib `lbnode_t::end`, `bam_endpos`).
+    pub(crate) record: RawRecord,
+    pub(crate) reference_id: i32,
+    pub(crate) start: i64,
     pub(crate) end: i64,
-    /// Decoded CIGAR `(op, len)` cached once at feed time.
     pub(crate) cigar: Vec<(u8, i64)>,
     pub(crate) state: CigarState,
 }
 
-/// `bam_endpos`: 0-based exclusive reference end = pos + reference span, with a
-/// 1-bp floor for an empty/clip-only CIGAR (htslib).
-fn end_pos(beg: i64, cigar: &[(u8, i64)]) -> i64 {
-    let span: i64 = cigar
-        .iter()
-        .filter(|(op, _)| consumes_ref(*op))
-        .map(|(_, len)| len)
-        .sum();
-    beg + if span > 0 { span } else { 1 }
+struct ValidatedRecord {
+    reference_id: i32,
+    start: i64,
+    end: i64,
+    cigar: Vec<(u8, i64)>,
 }
 
-/// Engine options — the overlap toggle and flag filters. Base-quality and mapq
-/// thresholds are applied by the consumer (they affect the encoded column, not
-/// which positions exist), exactly as in `bam_plcmd.c` where `min_baseQ` gates
-/// per-base inside the output loop.
-#[derive(Clone, Debug)]
-pub struct PileupOpts {
-    /// Remove overlapping-mate base qualities (htslib `MPLP_SMART_OVERLAPS`,
-    /// `samtools mpileup` default ON).
-    pub smart_overlaps: bool,
-    /// Skip PAIRED reads that are not PROPER_PAIR (htslib `MPLP_NO_ORPHAN`,
-    /// `samtools mpileup` default ON).
-    pub no_orphan: bool,
-    /// Minimum MAPQ; reads below are skipped (htslib `min_mq`, default 0).
-    pub min_mapq: u8,
-    /// FLAG bits any of which exclude a read (htslib `rflag_filter`, default
-    /// `UNMAP|SECONDARY|QCFAIL|DUP` = 0x704).
-    pub rflag_filter: u16,
-    /// FLAG bits all-absent → exclude (htslib `rflag_require`, default 0 = off).
-    pub rflag_require: u16,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EngineState {
+    Active,
+    Finished,
+    Failed,
 }
 
-impl Default for PileupOpts {
-    fn default() -> Self {
-        Self {
-            smart_overlaps: true,
-            no_orphan: true,
-            min_mapq: 0,
-            rflag_filter: 0x704,
-            rflag_require: 0,
-        }
+/// A record and its projection in one pileup column.
+#[derive(Clone, Copy)]
+pub struct ColumnEntry<'a> {
+    node: &'a Node,
+    projection: &'a PileupRead,
+}
+
+impl<'a> ColumnEntry<'a> {
+    pub fn record(self) -> &'a RawRecord {
+        &self.node.record
+    }
+
+    pub fn projection(self) -> &'a PileupRead {
+        self.projection
+    }
+
+    /// The decoded BAM CIGAR, including a `CG:B,I` long CIGAR when present.
+    pub fn cigar(self) -> impl ExactSizeIterator<Item = (u8, u32)> + 'a {
+        self.node
+            .cigar
+            .iter()
+            .map(|&(kind, length)| (kind, u32::try_from(length).unwrap()))
     }
 }
 
-/// A pileup column: every read overlapping reference position `pos` on `tid`,
-/// with its resolved per-read state. `records[i]` is the record for
-/// `reads[i].read_index` (i.e. `read_index == i`); records borrow the engine's
-/// buffer, so no per-position copy is made (qualities already reflect any
-/// overlap tweak). The two slices are index-aligned.
+/// A borrowed pileup column.
 pub struct Column<'a> {
-    pub tid: i32,
-    pub pos: i64,
-    pub records: Vec<&'a RawRecord>,
-    pub reads: Vec<PileupRead>,
+    reference_id: i32,
+    position: i64,
+    nodes: &'a [Node],
+    node_indices: &'a [usize],
+    projections: &'a [PileupRead],
 }
 
-/// Streaming pileup over a coordinate-sorted record source.
-///
-/// `feed` pushes one record (applying read-level filters and overlap
-/// bookkeeping); `next_column` drains ready columns. The canonical driver is
-/// [`run`]: feed until the buffer's furthest start passes the emit cursor, drain
-/// ready columns, repeat; at end of input `finish` then drain the tail.
+impl Column<'_> {
+    pub fn reference_id(&self) -> i32 {
+        self.reference_id
+    }
+
+    pub fn position(&self) -> i64 {
+        self.position
+    }
+
+    pub fn len(&self) -> usize {
+        self.projections.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.projections.is_empty()
+    }
+
+    pub fn entries(&self) -> impl ExactSizeIterator<Item = ColumnEntry<'_>> {
+        self.node_indices
+            .iter()
+            .copied()
+            .zip(self.projections)
+            .map(|(index, projection)| ColumnEntry {
+                node: &self.nodes[index],
+                projection,
+            })
+    }
+}
+
+/// A fallible pileup engine over a validated coordinate-sorted BAM stream.
 pub struct PileupEngine {
-    opts: PileupOpts,
-    pub(crate) nodes: Vec<Node>,
-    seeded: bool,
-    /// Emit cursor (htslib `iter->tid` / `iter->pos`).
-    tid: i32,
-    pos: i64,
-    /// Furthest (tid, pos) start of any fed read (htslib `max_tid`/`max_pos`).
-    max_tid: i32,
-    max_pos: i64,
-    is_eof: bool,
-    /// name → index in `nodes` of the still-awaited first mate of a pair.
+    reference_lengths: Vec<u64>,
+    options: PileupOptions,
+    nodes: Vec<Node>,
+    state: EngineState,
+    cursor: Option<(i32, i64)>,
+    last_seen: Option<(i32, i64)>,
     overlaps: HashMap<Vec<u8>, usize>,
-    /// `nodes` indices of reads in the most recently produced column, aligned
-    /// with the emitted `reads` so `record(i)` is O(1).
-    column_idx: Vec<usize>,
+    column_indices: Vec<usize>,
+    column_projections: Vec<PileupRead>,
 }
 
 impl PileupEngine {
-    pub fn new(opts: PileupOpts) -> Self {
+    pub fn new(reference_lengths: impl IntoIterator<Item = u64>, options: PileupOptions) -> Self {
         Self {
-            opts,
+            reference_lengths: reference_lengths.into_iter().collect(),
+            options,
             nodes: Vec::new(),
-            seeded: false,
-            tid: 0,
-            pos: 0,
-            max_tid: 0,
-            max_pos: 0,
-            is_eof: false,
+            state: EngineState::Active,
+            cursor: None,
+            last_seen: None,
             overlaps: HashMap::new(),
-            column_idx: Vec::new(),
+            column_indices: Vec::new(),
+            column_projections: Vec::new(),
         }
     }
 
-    fn passes_filters(&self, rec: &RawRecord) -> bool {
-        let flag = rec.flags();
-        // bam_plp_push skips tid<0 / FUNMAP; mplp_func then applies flag
-        // filters, mapq and orphan rule (bam_plcmd.c:413-458) in this order.
-        if rec.reference_sequence_id() < 0 || flag & FLAG_UNMAPPED != 0 {
-            return false;
+    /// Validate and push one record. Filtered records still advance the sorted
+    /// input watermark.
+    pub fn push(&mut self, record: RawRecord) -> Result<()> {
+        match self.state {
+            EngineState::Finished => return Err(PileupError::Finished),
+            EngineState::Failed => return Err(PileupError::Failed),
+            EngineState::Active => {}
         }
-        if self.opts.rflag_require != 0 && flag & self.opts.rflag_require == 0 {
-            return false;
-        }
-        if self.opts.rflag_filter != 0 && flag & self.opts.rflag_filter != 0 {
-            return false;
-        }
-        if rec.mapping_quality() < self.opts.min_mapq {
-            return false;
-        }
-        if self.opts.no_orphan && flag & FLAG_PAIRED != 0 && flag & FLAG_PROPER_PAIR == 0 {
-            return false;
-        }
-        true
-    }
 
-    /// Push one record into the active set (htslib `bam_plp_push`). Filtered-out
-    /// records still drop their overlap bookkeeping, matching htslib's
-    /// `overlap_remove` on skip.
-    pub fn feed(&mut self, rec: RawRecord) {
-        if !self.passes_filters(&rec) {
-            if self.opts.smart_overlaps {
-                self.overlaps.remove(rec.name());
-            }
-            return;
-        }
-        let tid = rec.reference_sequence_id();
-        let beg = i64::from(rec.alignment_start());
-        let cigar: Vec<(u8, i64)> = rec.cigar_ops().map(|(o, l)| (o, i64::from(l))).collect();
-        let end = end_pos(beg, &cigar);
+        let projection = match self.validate_record(&record) {
+            Ok(projection) => projection,
+            Err(error) => return self.fail(error),
+        };
+        let Some(ValidatedRecord {
+            reference_id,
+            start,
+            end,
+            cigar,
+        }) = projection
+        else {
+            self.remove_overlap(&record);
+            return Ok(());
+        };
 
-        let idx = self.nodes.len();
+        if let Some((previous_tid, previous_pos)) = self.last_seen
+            && (reference_id, start) < (previous_tid, previous_pos)
+        {
+            return self.fail(PileupError::Unsorted {
+                previous_tid,
+                previous_pos,
+                current_tid: reference_id,
+                current_pos: start,
+            });
+        }
+        self.last_seen = Some((reference_id, start));
+
+        if self.options.filter.rejects(&record) || end == start {
+            self.remove_overlap(&record);
+            return Ok(());
+        }
+
+        if self.nodes.is_empty() {
+            self.cursor = Some((reference_id, start));
+        }
+
+        let index = self.nodes.len();
         self.nodes.push(Node {
-            rec,
-            tid,
-            beg,
+            record,
+            reference_id,
+            start,
             end,
             cigar,
             state: CigarState::default(),
         });
-
-        self.max_tid = tid;
-        self.max_pos = beg;
-        if !self.seeded {
-            self.tid = tid;
-            self.pos = beg;
-            self.seeded = true;
+        if self.options.adjust_overlaps {
+            self.push_overlap(index);
         }
+        Ok(())
+    }
 
-        if self.opts.smart_overlaps {
-            self.overlap_push(idx);
+    /// Signal end of input. Repeating this call is harmless.
+    pub fn finish(&mut self) -> Result<()> {
+        match self.state {
+            EngineState::Active => {
+                self.state = EngineState::Finished;
+                self.overlaps.clear();
+                Ok(())
+            }
+            EngineState::Finished => Ok(()),
+            EngineState::Failed => Err(PileupError::Failed),
         }
     }
 
-    /// htslib `overlap_push`: when the second mate of a proper pair arrives,
-    /// tweak the first mate's overlapping-base qualities.
-    fn overlap_push(&mut self, idx: usize) {
-        let node = &self.nodes[idx];
-        let flag = node.rec.flags();
-        if flag & FLAG_MATE_UNMAPPED != 0 || flag & FLAG_PROPER_PAIR == 0 {
-            return;
+    /// Emit every column made safe by the current input watermark.
+    ///
+    /// A callback error leaves the rejected column pending for a later retry.
+    pub fn drain<E>(
+        &mut self,
+        mut emit: impl FnMut(&Column<'_>) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E> {
+        while let Some((reference_id, position)) = self.step() {
+            let column = Column {
+                reference_id,
+                position,
+                nodes: &self.nodes,
+                node_indices: &self.column_indices,
+                projections: &self.column_projections,
+            };
+            emit(&column)?;
+            self.advance_cursor();
         }
-        let mtid = node.rec.mate_reference_sequence_id();
-        let isize = i64::from(node.rec.template_length());
-        let l_qseq = node.rec.sequence_len() as i64;
-        let mpos = i64::from(node.rec.mate_alignment_start());
-        if (mtid >= 0 && node.tid != mtid) || (isize.abs() >= 2 * l_qseq && mpos >= node.end) {
-            return;
-        }
-        let name = node.rec.name().to_vec();
-        match self.overlaps.get(&name).copied() {
-            None => {
-                let beg = node.beg;
-                if mpos >= beg || (flag & FLAG_PAIRED != 0 && mpos == -1) {
-                    self.overlaps.insert(name, idx);
-                }
-            }
-            Some(first_idx) => {
-                self.overlaps.remove(&name);
-                self.tweak_overlap(first_idx, idx);
-            }
-        }
+        Ok(())
     }
 
-    /// Apply [`tweak_overlap_quality`] to the two mate nodes. Splits the slice so
-    /// both can be borrowed mutably at once.
-    fn tweak_overlap(&mut self, a_idx: usize, b_idx: usize) {
-        let (lo, hi) = (a_idx.min(b_idx), a_idx.max(b_idx));
-        let (left, right) = self.nodes.split_at_mut(hi);
-        let (a, b) = if a_idx < b_idx {
-            (&mut left[lo], &mut right[0])
-        } else {
-            (&mut right[0], &mut left[lo])
+    fn fail<T>(&mut self, error: PileupError) -> Result<T> {
+        self.state = EngineState::Failed;
+        Err(error)
+    }
+
+    fn validate_record(&self, record: &RawRecord) -> Result<Option<ValidatedRecord>> {
+        let flags = record.flags();
+        let reference_id = record.reference_sequence_id();
+        if flags & FLAG_UNMAPPED != 0 {
+            return Ok(None);
+        }
+        if reference_id < 0 {
+            return Err(invalid(record, "a mapped record has no reference"));
+        }
+
+        let reference_index = usize::try_from(reference_id).unwrap();
+        let Some(&reference_length) = self.reference_lengths.get(reference_index) else {
+            return Err(invalid(
+                record,
+                format!("reference ID {reference_id} is absent from the header"),
+            ));
         };
-        tweak_overlap_quality(a, b);
+
+        let start = i64::from(record.alignment_start());
+        if start < 0 {
+            return Err(invalid(record, "a mapped record has no alignment start"));
+        }
+        if u64::try_from(start).unwrap() >= reference_length {
+            return Err(invalid(
+                record,
+                format!("alignment start {start} is outside reference length {reference_length}"),
+            ));
+        }
+
+        let cigar = decoded_cigar(record)?;
+        if cigar.is_empty() {
+            return Ok(Some(ValidatedRecord {
+                reference_id,
+                start,
+                end: start,
+                cigar,
+            }));
+        }
+
+        let query_span = cigar.iter().try_fold(0u64, |sum, &(kind, len)| {
+            if consumes_query(kind) {
+                sum.checked_add(u64::try_from(len).unwrap())
+            } else {
+                Some(sum)
+            }
+        });
+        let Some(query_span) = query_span else {
+            return Err(invalid(record, "CIGAR query span overflows"));
+        };
+        if query_span != record.sequence_len() as u64 {
+            return Err(invalid(
+                record,
+                format!(
+                    "CIGAR query span {query_span} differs from sequence length {}",
+                    record.sequence_len()
+                ),
+            ));
+        }
+
+        let reference_span = cigar.iter().try_fold(0i64, |sum, &(kind, len)| {
+            if consumes_reference(kind) {
+                sum.checked_add(len)
+            } else {
+                Some(sum)
+            }
+        });
+        let Some(reference_span) = reference_span else {
+            return Err(invalid(record, "CIGAR reference span overflows"));
+        };
+        let Some(end) = start.checked_add(reference_span) else {
+            return Err(invalid(record, "alignment end overflows"));
+        };
+        if u64::try_from(end).unwrap() > reference_length {
+            return Err(invalid(
+                record,
+                format!("alignment end {end} exceeds reference length {reference_length}"),
+            ));
+        }
+
+        Ok(Some(ValidatedRecord {
+            reference_id,
+            start,
+            end,
+            cigar,
+        }))
     }
 
-    /// Signal that no more records will be fed (htslib `bam_plp_push(NULL)`).
-    pub fn finish(&mut self) {
-        self.is_eof = true;
-    }
-
-    /// Resolve the next ready column into `reads` (cleared first) and return its
-    /// `(tid, pos)`, or `None` when the buffer cannot yet advance (more input
-    /// needed) or is exhausted at EOF. Mirrors htslib `bam_plp64_next`: prune
-    /// ended reads, collect those covering the cursor, resolve each one's cigar,
-    /// advance the cursor.
-    fn step(&mut self, reads: &mut Vec<PileupRead>) -> Option<(i32, i64)> {
+    fn step(&mut self) -> Option<(i32, i64)> {
+        if self.state == EngineState::Failed {
+            return None;
+        }
         loop {
-            if self.is_eof && self.nodes.is_empty() {
+            let (reference_id, position) = self.cursor?;
+            if self.state == EngineState::Finished && self.nodes.is_empty() {
                 return None;
             }
-            let can_emit = self.is_eof
-                || self.max_tid > self.tid
-                || (self.max_tid == self.tid && self.max_pos > self.pos);
+            let can_emit = self.state == EngineState::Finished
+                || self
+                    .last_seen
+                    .is_some_and(|watermark| watermark > (reference_id, position));
             if !can_emit {
                 return None;
             }
 
-            let cur_tid = self.tid;
-            let cur_pos = self.pos;
-            let pruned_any = self
-                .nodes
-                .iter()
-                .any(|node| node.tid < cur_tid || (node.tid == cur_tid && node.end <= cur_pos));
-            if pruned_any {
-                self.prune(cur_tid, cur_pos);
+            self.prune(reference_id, position);
+            if self.nodes.is_empty() {
+                self.cursor = None;
+                return None;
             }
 
-            reads.clear();
-            self.column_idx.clear();
-            // Cursor's covering reads are resolved in buffer order; `nodes` indices
-            // recorded in `column_idx` so `record(i)` is O(1) and `advance_cursor`
-            // (which never reorders nodes) keeps them valid.
-            let mut covering = 0usize;
-            for (slot, node) in self.nodes.iter_mut().enumerate() {
-                if node.tid == cur_tid && node.beg <= cur_pos {
-                    let resolved = resolve_cigar2(
-                        node.beg,
+            self.column_indices.clear();
+            self.column_projections.clear();
+            for (index, node) in self.nodes.iter_mut().enumerate() {
+                if node.reference_id == reference_id && node.start <= position {
+                    self.column_indices.push(index);
+                    self.column_projections.push(resolve(
+                        node.start,
                         node.end,
                         &node.cigar,
                         &mut node.state,
-                        cur_pos,
-                        covering,
-                    );
-                    reads.push(resolved);
-                    self.column_idx.push(slot);
-                    covering += 1;
+                        position,
+                    ));
                 }
             }
 
-            let have_reads = !reads.is_empty();
+            if !self.column_projections.is_empty() {
+                return Some((reference_id, position));
+            }
             self.advance_cursor();
-
-            if have_reads {
-                return Some((cur_tid, cur_pos));
-            }
-            if self.is_eof && self.nodes.is_empty() {
-                return None;
-            }
         }
     }
 
-    /// Borrow the record of the `i`-th read in the most recently stepped column.
-    fn record(&self, i: usize) -> &RawRecord {
-        &self.nodes[self.column_idx[i]].rec
-    }
-
-    /// Drop reads ending at or before `(tid, pos)`, keeping `overlaps` indices
-    /// consistent with the compacted arena.
-    fn prune(&mut self, tid: i32, pos: i64) {
-        let mut new_index: Vec<Option<usize>> = Vec::with_capacity(self.nodes.len());
-        let mut write = 0;
+    fn prune(&mut self, reference_id: i32, position: i64) {
+        let mut remap = Vec::with_capacity(self.nodes.len());
+        let mut next = 0;
         for node in &self.nodes {
-            let ended = node.tid < tid || (node.tid == tid && node.end <= pos);
-            new_index.push((!ended).then(|| {
-                let ni = write;
-                write += 1;
-                ni
+            let ended = node.reference_id < reference_id
+                || (node.reference_id == reference_id && node.end <= position);
+            remap.push((!ended).then(|| {
+                let index = next;
+                next += 1;
+                index
             }));
         }
-        // Compact kept nodes to the front in their original order.
-        let mut keep_iter = new_index.iter();
-        self.nodes.retain(|_| keep_iter.next().unwrap().is_some());
 
-        if self.opts.smart_overlaps && !self.overlaps.is_empty() {
-            self.overlaps
-                .retain(|_, idx| match new_index.get(*idx).copied().flatten() {
-                    Some(ni) => {
-                        *idx = ni;
-                        true
-                    }
-                    None => false,
-                });
-        }
-    }
-
-    /// Recompute the head (lowest-coordinate live read) and step the emit cursor
-    /// (htslib `bam_plp64_next` tail).
-    fn advance_cursor(&mut self) {
-        let head = self
-            .nodes
-            .iter()
-            .min_by(|a, b| (a.tid, a.beg).cmp(&(b.tid, b.beg)));
-        match head {
-            Some(h) => {
-                if self.tid < h.tid {
-                    self.tid = h.tid;
-                    self.pos = h.beg;
-                } else if self.pos < h.beg {
-                    self.pos = h.beg;
-                } else {
-                    self.pos += 1;
+        let mut keep = remap.iter();
+        self.nodes.retain(|_| keep.next().unwrap().is_some());
+        self.overlaps
+            .retain(|_, index| match remap.get(*index).copied().flatten() {
+                Some(new_index) => {
+                    *index = new_index;
+                    true
                 }
-            }
-            None => self.pos += 1,
+                None => false,
+            });
+    }
+
+    fn advance_cursor(&mut self) {
+        let Some(&(mut reference_id, mut position)) = self.cursor.as_ref() else {
+            return;
+        };
+        let Some(head) = self.nodes.first() else {
+            self.cursor = None;
+            return;
+        };
+
+        if reference_id < head.reference_id {
+            reference_id = head.reference_id;
+            position = head.start;
+        } else if position < head.start {
+            position = head.start;
+        } else {
+            position += 1;
+        }
+        self.cursor = Some((reference_id, position));
+    }
+
+    fn remove_overlap(&mut self, record: &RawRecord) {
+        if self.options.adjust_overlaps {
+            self.overlaps.remove(record.name());
         }
     }
 
-    /// Drain every column whose position is now safe to emit, calling `emit` for
-    /// each. Reuses an internal `reads` buffer across columns. A column borrows
-    /// the engine's record buffer for the duration of the `emit` call.
-    pub(crate) fn drain<F, E>(&mut self, reads: &mut Vec<PileupRead>, emit: &mut F) -> Result<(), E>
-    where
-        F: FnMut(&Column) -> Result<(), E>,
-    {
-        while let Some((tid, pos)) = self.step(reads) {
-            let records: Vec<&RawRecord> = (0..reads.len()).map(|i| self.record(i)).collect();
-            let col = Column {
-                tid,
-                pos,
-                records,
-                reads: std::mem::take(reads),
-            };
-            emit(&col)?;
-            *reads = col.reads;
+    fn push_overlap(&mut self, index: usize) {
+        let node = &self.nodes[index];
+        let flags = node.record.flags();
+        if flags & FLAG_MATE_UNMAPPED != 0 || flags & FLAG_PROPER_PAIR == 0 {
+            return;
         }
-        Ok(())
+
+        let mate_reference_id = node.record.mate_reference_sequence_id();
+        let template_length = i64::from(node.record.template_length());
+        let sequence_length = node.record.sequence_len() as i64;
+        let mate_start = i64::from(node.record.mate_alignment_start());
+        if (mate_reference_id >= 0 && node.reference_id != mate_reference_id)
+            || (template_length.abs() >= 2 * sequence_length && mate_start >= node.end)
+        {
+            return;
+        }
+
+        let name = node.record.name().to_vec();
+        if let Some(first_index) = self.overlaps.remove(&name) {
+            self.adjust_overlap(first_index, index);
+        } else if mate_start >= node.start || (flags & FLAG_PAIRED != 0 && mate_start == -1) {
+            self.overlaps.insert(name, index);
+        }
+    }
+
+    fn adjust_overlap(&mut self, first_index: usize, second_index: usize) {
+        let (low, high) = (first_index.min(second_index), first_index.max(second_index));
+        let (left, right) = self.nodes.split_at_mut(high);
+        let (first, second) = if first_index < second_index {
+            (&mut left[low], &mut right[0])
+        } else {
+            (&mut right[0], &mut left[low])
+        };
+        adjust_overlap_qualities(first, second);
     }
 }
 
-/// Drive the engine over a record source to completion, calling `emit` for each
-/// pileup column in coordinate order. `next_record` returns `Ok(None)` at end of
-/// input. The canonical consumer loop; mpileup and consensus differ only in
-/// `emit`.
-pub fn run<F, E>(
-    engine: &mut PileupEngine,
-    mut next_record: impl FnMut() -> Result<Option<RawRecord>, E>,
-    mut emit: F,
-) -> Result<(), E>
-where
-    F: FnMut(&Column) -> Result<(), E>,
-{
-    let mut reads: Vec<PileupRead> = Vec::new();
-    while let Some(rec) = next_record()? {
-        engine.feed(rec);
-        engine.drain(&mut reads, &mut emit)?;
+fn decoded_cigar(record: &RawRecord) -> Result<Vec<(u8, i64)>> {
+    let raw = record.cigar_ops().collect::<Vec<_>>();
+    let cigar = if is_long_cigar_placeholder(record, &raw) {
+        decode_long_cigar(record)?
+    } else {
+        raw
+    };
+
+    cigar
+        .into_iter()
+        .map(|(kind, len)| {
+            if kind > 8 {
+                return Err(invalid(
+                    record,
+                    format!("unsupported CIGAR operation {kind}"),
+                ));
+            }
+            if len == 0 {
+                return Err(invalid(record, "CIGAR contains a zero-length operation"));
+            }
+            Ok((kind, i64::from(len)))
+        })
+        .collect()
+}
+
+fn is_long_cigar_placeholder(record: &RawRecord, cigar: &[(u8, u32)]) -> bool {
+    cigar.len() == 2
+        && cigar[0] == (SOFT_CLIP, record.sequence_len() as u32)
+        && cigar[1].0 == REFERENCE_SKIP
+        && record.aux_type(*b"CG") == Some(b'B')
+}
+
+fn decode_long_cigar(record: &RawRecord) -> Result<Vec<(u8, u32)>> {
+    let value = record
+        .aux_value(*b"CG")
+        .ok_or_else(|| invalid(record, "CG long-CIGAR field is absent"))?;
+    if value.len() < 5 || value[0] != b'I' {
+        return Err(invalid(record, "CG long-CIGAR field is not a B,I array"));
     }
-    engine.finish();
-    engine.drain(&mut reads, &mut emit)?;
-    Ok(())
+    let count = u32::from_le_bytes(value[1..5].try_into().unwrap()) as usize;
+    if count <= usize::from(u16::MAX) {
+        return Err(invalid(
+            record,
+            "CG long-CIGAR field does not exceed the BAM operation limit",
+        ));
+    }
+    let expected = 5usize
+        .checked_add(
+            count
+                .checked_mul(4)
+                .ok_or_else(|| invalid(record, "CG long-CIGAR length overflows"))?,
+        )
+        .ok_or_else(|| invalid(record, "CG long-CIGAR length overflows"))?;
+    if value.len() != expected {
+        return Err(invalid(record, "CG long-CIGAR field has the wrong length"));
+    }
+
+    let mut cigar = Vec::with_capacity(count);
+    for chunk in value[5..].chunks_exact(4) {
+        let packed = u32::from_le_bytes(chunk.try_into().unwrap());
+        cigar.push(((packed & 0x0f) as u8, packed >> 4));
+    }
+    let reference_span = cigar
+        .iter()
+        .filter(|(kind, _)| consumes_reference(*kind))
+        .map(|(_, len)| u64::from(*len))
+        .sum::<u64>();
+    let placeholder_span = record.cigar_ops().nth(1).unwrap().1;
+    if reference_span != u64::from(placeholder_span) {
+        return Err(invalid(
+            record,
+            "CG long-CIGAR reference span differs from its placeholder",
+        ));
+    }
+    Ok(cigar)
+}
+
+fn invalid(record: &RawRecord, reason: impl Into<String>) -> PileupError {
+    PileupError::InvalidRecord {
+        name: String::from_utf8_lossy(record.name()).into_owned(),
+        reason: reason.into(),
+    }
 }

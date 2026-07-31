@@ -1,20 +1,21 @@
 [package]
 name = "rsomics-pileup"
-version = "0.1.0"
-description = "Coordinate-sorted BAM pileup engine (htslib bam_plp port): per-position read columns with CIGAR-resolved qpos/indel/head/tail and overlapping-mate quality removal. Layer A primitive shared by rsomics-bam-mpileup and rsomics-bam-consensus."
+version = "0.2.0"
+description = "Validated low-allocation pileup columns for rsomics alignment consumers"
 edition = "2024"
 rust-version = "1.91"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/omics-rust/rsomics-world"
+repository = "https://github.com/omics-rust/rsomics-pileup"
+homepage = "https://github.com/omics-rust/rsomics-pileup"
+documentation = "https://docs.rs/rsomics-pileup"
 authors = ["Zane Leong <efd@live.com>"]
 readme = "README.md"
 categories = ["science"]
 keywords = ["bam", "pileup", "bioinformatics", "samtools", "mpileup"]
 
 [dependencies]
-rsomics-common = { version = "0.6" }
-rsomics-bamio = { version = "0.1.6" }
-noodles = { version = "0.110", features = ["sam", "bam"] }
+rsomics-bamio = { version = "0.2" }
+thiserror = "2"
 
 [dev-dependencies]
-tempfile = "3"
+rsomics-bamio = { version = "0.2" }
