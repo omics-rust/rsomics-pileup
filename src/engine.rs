@@ -1,4 +1,5 @@
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 
 use rsomics_bamio::raw::RawRecord;
 
@@ -65,6 +66,7 @@ impl RecordFilter {
 pub struct PileupOptions {
     pub filter: RecordFilter,
     pub adjust_overlaps: bool,
+    pub maximum_depth_per_source: Option<usize>,
 }
 
 pub(crate) struct Node {
@@ -82,6 +84,11 @@ struct ValidatedRecord {
     start: i64,
     end: i64,
     cigar: Vec<(u8, i64)>,
+}
+
+struct SourceDepth {
+    reference_id: i32,
+    ends: BinaryHeap<Reverse<i64>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -167,6 +174,7 @@ pub struct PileupEngine {
     cursor: Option<(i32, i64)>,
     last_seen: Option<(i32, i64)>,
     overlaps: HashMap<u32, HashMap<Vec<u8>, usize>>,
+    source_depths: HashMap<u32, SourceDepth>,
     column_indices: Vec<usize>,
     column_projections: Vec<PileupRead>,
 }
@@ -181,6 +189,7 @@ impl PileupEngine {
             cursor: None,
             last_seen: None,
             overlaps: HashMap::new(),
+            source_depths: HashMap::new(),
             column_indices: Vec::new(),
             column_projections: Vec::new(),
         }
@@ -231,6 +240,10 @@ impl PileupEngine {
             self.remove_overlap(source_id, &record);
             return Ok(());
         }
+        if self.at_source_depth_limit(source_id, reference_id, start, end) {
+            self.remove_overlap(source_id, &record);
+            return Ok(());
+        }
 
         if self.nodes.is_empty() {
             self.cursor = Some((reference_id, start));
@@ -258,6 +271,7 @@ impl PileupEngine {
             EngineState::Active => {
                 self.state = EngineState::Finished;
                 self.overlaps.clear();
+                self.source_depths.clear();
                 Ok(())
             }
             EngineState::Finished => Ok(()),
@@ -478,6 +492,38 @@ impl PileupEngine {
             if entries.is_empty() {
                 self.overlaps.remove(&source_id);
             }
+        }
+    }
+
+    fn at_source_depth_limit(
+        &mut self,
+        source_id: u32,
+        reference_id: i32,
+        start: i64,
+        end: i64,
+    ) -> bool {
+        let Some(maximum) = self.options.maximum_depth_per_source else {
+            return false;
+        };
+        let depth = self
+            .source_depths
+            .entry(source_id)
+            .or_insert_with(|| SourceDepth {
+                reference_id,
+                ends: BinaryHeap::new(),
+            });
+        if depth.reference_id != reference_id {
+            depth.reference_id = reference_id;
+            depth.ends.clear();
+        }
+        while depth.ends.peek().is_some_and(|Reverse(end)| *end <= start) {
+            depth.ends.pop();
+        }
+        if depth.ends.len() >= maximum {
+            true
+        } else {
+            depth.ends.push(Reverse(end));
+            false
         }
     }
 

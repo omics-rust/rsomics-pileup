@@ -321,6 +321,7 @@ fn flag_filters_have_distinct_any_and_all_semantics() {
                     minimum_mapping_quality: 0,
                 },
                 adjust_overlaps: false,
+                maximum_depth_per_source: None,
             },
         )
         .unwrap();
@@ -446,6 +447,39 @@ fn source_identity_prevents_cross_input_mate_pairing() {
         })
         .unwrap();
     assert_eq!(source_qualities.unwrap(), [(7, 40), (8, 40)]);
+}
+
+#[test]
+fn depth_limit_is_applied_per_input_source() {
+    let mut engine = PileupEngine::new(
+        [100],
+        PileupOptions {
+            maximum_depth_per_source: Some(2),
+            ..PileupOptions::default()
+        },
+    );
+    for source_id in [7, 7, 7, 8] {
+        engine
+            .push_with_source(source_id, simple(0, &[(MATCH, 2)], b"AA"))
+            .unwrap();
+    }
+    engine.finish().unwrap();
+
+    let mut sources = None;
+    engine
+        .drain(|column| {
+            if column.position() == 0 {
+                sources = Some(
+                    column
+                        .entries()
+                        .map(|entry| entry.source_id())
+                        .collect::<Vec<_>>(),
+                );
+            }
+            Ok::<_, ()>(())
+        })
+        .unwrap();
+    assert_eq!(sources.unwrap(), [7, 7, 8]);
 }
 
 #[test]
