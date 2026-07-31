@@ -390,6 +390,65 @@ fn overlapping_mates_keep_one_combined_quality() {
 }
 
 #[test]
+fn source_identity_prevents_cross_input_mate_pairing() {
+    let first = record(RecordSpec {
+        name: b"pair",
+        reference_id: 0,
+        position: 0,
+        flags: PROPER_PAIR,
+        cigar: &[(MATCH, 5)],
+        bases: b"AAAAA",
+        qualities: &[40; 5],
+        mate_reference_id: 0,
+        mate_position: 2,
+        template_length: 7,
+    });
+    let second = record(RecordSpec {
+        name: b"pair",
+        reference_id: 0,
+        position: 2,
+        flags: PROPER_PAIR,
+        cigar: &[(MATCH, 5)],
+        bases: b"AAAAA",
+        qualities: &[40; 5],
+        mate_reference_id: 0,
+        mate_position: 0,
+        template_length: -7,
+    });
+    let mut engine = PileupEngine::new(
+        [100],
+        PileupOptions {
+            adjust_overlaps: true,
+            ..PileupOptions::default()
+        },
+    );
+    engine.push_with_source(7, first).unwrap();
+    engine.push_with_source(8, second).unwrap();
+    engine.finish().unwrap();
+
+    let mut source_qualities = None;
+    engine
+        .drain(|column| {
+            if column.position() == 2 {
+                source_qualities = Some(
+                    column
+                        .entries()
+                        .map(|entry| {
+                            (
+                                entry.source_id(),
+                                entry.record().quality_scores()[entry.projection().qpos],
+                            )
+                        })
+                        .collect::<Vec<_>>(),
+                );
+            }
+            Ok::<_, ()>(())
+        })
+        .unwrap();
+    assert_eq!(source_qualities.unwrap(), [(7, 40), (8, 40)]);
+}
+
+#[test]
 fn long_cigar_uses_the_cg_array() {
     let mut record = simple(7, &[(SOFT_CLIP, 1), (REFERENCE_SKIP, 1)], b"A");
     let count = usize::from(u16::MAX) + 1;

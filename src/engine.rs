@@ -69,6 +69,7 @@ pub struct PileupOptions {
 
 pub(crate) struct Node {
     pub(crate) record: RawRecord,
+    pub(crate) source_id: u32,
     pub(crate) reference_id: i32,
     pub(crate) start: i64,
     pub(crate) end: i64,
@@ -100,6 +101,10 @@ pub struct ColumnEntry<'a> {
 impl<'a> ColumnEntry<'a> {
     pub fn record(self) -> &'a RawRecord {
         &self.node.record
+    }
+
+    pub fn source_id(self) -> u32 {
+        self.node.source_id
     }
 
     pub fn projection(self) -> &'a PileupRead {
@@ -161,7 +166,7 @@ pub struct PileupEngine {
     state: EngineState,
     cursor: Option<(i32, i64)>,
     last_seen: Option<(i32, i64)>,
-    overlaps: HashMap<Vec<u8>, usize>,
+    overlaps: HashMap<u32, HashMap<Vec<u8>, usize>>,
     column_indices: Vec<usize>,
     column_projections: Vec<PileupRead>,
 }
@@ -184,6 +189,11 @@ impl PileupEngine {
     /// Validate and push one record. Filtered records still advance the sorted
     /// input watermark.
     pub fn push(&mut self, record: RawRecord) -> Result<()> {
+        self.push_with_source(0, record)
+    }
+
+    /// Validate and push one record while retaining its input-stream identity.
+    pub fn push_with_source(&mut self, source_id: u32, record: RawRecord) -> Result<()> {
         match self.state {
             EngineState::Finished => return Err(PileupError::Finished),
             EngineState::Failed => return Err(PileupError::Failed),
@@ -201,7 +211,7 @@ impl PileupEngine {
             cigar,
         }) = projection
         else {
-            self.remove_overlap(&record);
+            self.remove_overlap(source_id, &record);
             return Ok(());
         };
 
@@ -218,7 +228,7 @@ impl PileupEngine {
         self.last_seen = Some((reference_id, start));
 
         if self.options.filter.rejects(&record) || end == start {
-            self.remove_overlap(&record);
+            self.remove_overlap(source_id, &record);
             return Ok(());
         }
 
@@ -229,6 +239,7 @@ impl PileupEngine {
         let index = self.nodes.len();
         self.nodes.push(Node {
             record,
+            source_id,
             reference_id,
             start,
             end,
@@ -427,14 +438,16 @@ impl PileupEngine {
 
         let mut keep = remap.iter();
         self.nodes.retain(|_| keep.next().unwrap().is_some());
-        self.overlaps
-            .retain(|_, index| match remap.get(*index).copied().flatten() {
+        self.overlaps.retain(|_, entries| {
+            entries.retain(|_, index| match remap.get(*index).copied().flatten() {
                 Some(new_index) => {
                     *index = new_index;
                     true
                 }
                 None => false,
             });
+            !entries.is_empty()
+        });
     }
 
     fn advance_cursor(&mut self) {
@@ -457,9 +470,14 @@ impl PileupEngine {
         self.cursor = Some((reference_id, position));
     }
 
-    fn remove_overlap(&mut self, record: &RawRecord) {
-        if self.options.adjust_overlaps {
-            self.overlaps.remove(record.name());
+    fn remove_overlap(&mut self, source_id: u32, record: &RawRecord) {
+        if self.options.adjust_overlaps
+            && let Some(entries) = self.overlaps.get_mut(&source_id)
+        {
+            entries.remove(record.name());
+            if entries.is_empty() {
+                self.overlaps.remove(&source_id);
+            }
         }
     }
 
@@ -480,11 +498,13 @@ impl PileupEngine {
             return;
         }
 
+        let source_id = node.source_id;
         let name = node.record.name().to_vec();
-        if let Some(first_index) = self.overlaps.remove(&name) {
+        let entries = self.overlaps.entry(source_id).or_default();
+        if let Some(first_index) = entries.remove(name.as_slice()) {
             self.adjust_overlap(first_index, index);
         } else if mate_start >= node.start || (flags & FLAG_PAIRED != 0 && mate_start == -1) {
-            self.overlaps.insert(name, index);
+            entries.insert(name, index);
         }
     }
 
