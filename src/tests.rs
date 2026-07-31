@@ -264,6 +264,85 @@ fn prepared_column_remains_pending_after_callback_error() {
 }
 
 #[test]
+fn partial_baq_waits_for_an_indel_trigger() {
+    let reference = b"CGTCTACTACG";
+    let record = raw_record(0, &[(MATCH, 11)], b"CGTCTCCTACG", &[40; 11]);
+    let mut engine = PileupEngine::new([reference.len() as u64], PileupOptions::default());
+    engine.push(record).unwrap();
+    engine.finish().unwrap();
+    let mut fetches = 0;
+
+    engine
+        .drain_with(|context| {
+            context.apply_partial_baq(500, BaqOptions::default(), |_, range, buffer| {
+                fetches += 1;
+                buffer.extend_from_slice(&reference[range]);
+                Ok::<_, PileupError>(())
+            })
+        })
+        .unwrap();
+
+    assert_eq!(fetches, 0);
+}
+
+#[test]
+fn partial_baq_skips_a_lone_indel_read() {
+    let reference = b"CGTCTACTACG";
+    let record = raw_record(
+        0,
+        &[(MATCH, 5), (INSERTION, 1), (MATCH, 6)],
+        b"CGTCTCACTACG",
+        &[40; 12],
+    );
+    let mut engine = PileupEngine::new([reference.len() as u64], PileupOptions::default());
+    engine.push(record).unwrap();
+    engine.finish().unwrap();
+    let mut fetches = 0;
+
+    engine
+        .drain_with(|context| {
+            context.apply_partial_baq(500, BaqOptions::default(), |_, range, buffer| {
+                fetches += 1;
+                buffer.extend_from_slice(&reference[range]);
+                Ok::<_, PileupError>(())
+            })
+        })
+        .unwrap();
+
+    assert_eq!(fetches, 0);
+}
+
+#[test]
+fn partial_baq_realigns_supported_indel_evidence_once() {
+    let reference = b"CGTCTACTACG";
+    let make_record = || {
+        raw_record(
+            0,
+            &[(MATCH, 5), (INSERTION, 1), (MATCH, 6)],
+            b"CGTCTCACTACG",
+            &[40; 12],
+        )
+    };
+    let mut engine = PileupEngine::new([reference.len() as u64], PileupOptions::default());
+    engine.push(make_record()).unwrap();
+    engine.push(make_record()).unwrap();
+    engine.finish().unwrap();
+    let mut fetches = 0;
+
+    engine
+        .drain_with(|context| {
+            context.apply_partial_baq(500, BaqOptions::default(), |_, range, buffer| {
+                fetches += 1;
+                buffer.extend_from_slice(&reference[range]);
+                Ok::<_, PileupError>(())
+            })
+        })
+        .unwrap();
+
+    assert_eq!(fetches, 2);
+}
+
+#[test]
 fn every_mapped_record_is_checked_for_coordinate_order() {
     let options = PileupOptions {
         filter: RecordFilter {

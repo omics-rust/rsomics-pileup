@@ -6,7 +6,8 @@ use rsomics_bamio::raw::RawRecord;
 
 use crate::baq::{BaqOptions, BaqRealigner};
 use crate::cigar::{
-    CigarState, PileupRead, REFERENCE_SKIP, SOFT_CLIP, consumes_query, consumes_reference, resolve,
+    CigarState, DELETION, HARD_CLIP, INSERTION, PileupRead, REFERENCE_SKIP, SOFT_CLIP,
+    consumes_query, consumes_reference, resolve,
 };
 use crate::error::{PileupError, Result};
 use crate::overlap::adjust_overlap_qualities;
@@ -79,6 +80,8 @@ pub(crate) struct Node {
     pub(crate) end: i64,
     pub(crate) cigar: Vec<(u8, i64)>,
     pub(crate) state: CigarState,
+    has_indel: bool,
+    has_soft_clip: bool,
     baq_done: bool,
 }
 
@@ -197,24 +200,60 @@ impl ColumnContext<'_> {
         &mut self,
         maximum_read_len: usize,
         options: BaqOptions,
+        fetch_reference: impl FnMut(i32, Range<usize>, &mut Vec<u8>) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E>
+    where
+        E: From<PileupError>,
+    {
+        self.apply_baq(BaqMode::Full, maximum_read_len, options, fetch_reference)
+    }
+
+    /// Apply BAQ once to selected active records when the current column
+    /// satisfies the bcftools partial-realignment trigger.
+    pub fn apply_partial_baq<E>(
+        &mut self,
+        maximum_read_len: usize,
+        options: BaqOptions,
+        fetch_reference: impl FnMut(i32, Range<usize>, &mut Vec<u8>) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E>
+    where
+        E: From<PileupError>,
+    {
+        self.apply_baq(BaqMode::Partial, maximum_read_len, options, fetch_reference)
+    }
+
+    fn apply_baq<E>(
+        &mut self,
+        mode: BaqMode,
+        maximum_read_len: usize,
+        options: BaqOptions,
         mut fetch_reference: impl FnMut(i32, Range<usize>, &mut Vec<u8>) -> std::result::Result<(), E>,
     ) -> std::result::Result<(), E>
     where
         E: From<PileupError>,
     {
-        let reference_index = usize::try_from(self.reference_id).expect("validated reference ID");
-        let reference_length = self.reference_lengths[reference_index];
+        let partial = (mode == BaqMode::Partial)
+            .then(|| PartialBaqStats::new(self.nodes, self.node_indices, self.projections));
+        if partial.as_ref().is_some_and(|stats| !stats.triggers()) {
+            return Ok(());
+        }
+
         for &index in self.node_indices {
             let node = &mut self.nodes[index];
-            let reference_len = usize::try_from(reference_length)
-                .map_err(|_| E::from(reference_too_long_for_baq(&node.record, reference_length)))?;
             if node.baq_done {
                 continue;
             }
-            if node.record.sequence_len() > maximum_read_len {
+            if node.record.sequence_len() > maximum_read_len
+                || partial.as_ref().is_some_and(|stats| stats.skips(node))
+            {
                 node.baq_done = true;
                 continue;
             }
+            let reference_index =
+                usize::try_from(node.reference_id).expect("validated reference ID");
+            let reference_length = self.reference_lengths[reference_index];
+            let reference_len = usize::try_from(reference_length)
+                .map_err(|_| E::from(reference_too_long_for_baq(&node.record, reference_length)))?;
             match BaqRealigner::reference_range(&node.record, reference_len).map_err(E::from)? {
                 Some(range) => {
                     self.baq_reference.clear();
@@ -252,6 +291,117 @@ impl ColumnContext<'_> {
         }
         Ok(())
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BaqMode {
+    Full,
+    Partial,
+}
+
+struct PartialBaqStats {
+    depth: usize,
+    indel_records: usize,
+    soft_clipped_records: usize,
+    minimum_indel: i64,
+    maximum_indel: i64,
+}
+
+impl PartialBaqStats {
+    fn new(nodes: &[Node], node_indices: &[usize], projections: &[PileupRead]) -> Self {
+        let mut stats = Self {
+            depth: projections.len(),
+            indel_records: 0,
+            soft_clipped_records: 0,
+            minimum_indel: i64::MAX,
+            maximum_indel: i64::MIN,
+        };
+        for (&index, projection) in node_indices.iter().zip(projections) {
+            let node = &nodes[index];
+            stats.indel_records += usize::from(projection.indel != 0 || node.has_indel);
+            stats.soft_clipped_records += usize::from(node.has_soft_clip);
+            stats.minimum_indel = stats.minimum_indel.min(projection.indel);
+            stats.maximum_indel = stats.maximum_indel.max(projection.indel);
+        }
+        stats
+    }
+
+    fn triggers(&self) -> bool {
+        self.indel_records != 0
+            && !(below_fraction(self.soft_clipped_records, self.depth, 1, 5)
+                && self.maximum_indel == self.minimum_indel
+                && (below_fraction(self.indel_records, self.depth, 1, 10)
+                    || self.indel_records == 1))
+    }
+
+    fn skips(&self, node: &Node) -> bool {
+        if self.depth > 15 && node.cigar.len() > 1 {
+            let long_read = node.record.sequence_len() > 500;
+            let (left_matches, match_ops) = terminal_match_length(&node.cigar, long_read, false);
+            if match_ops != node.cigar.len() {
+                let (right_matches, _) = terminal_match_length(&node.cigar, long_read, true);
+                let distance =
+                    40 + 10 * usize::from(self.depth < 40) + 10 * usize::from(self.depth < 20);
+                if left_matches >= distance * 4 && right_matches >= distance * 4 {
+                    return true;
+                }
+                let sparse_clips = if self.depth > 20 {
+                    below_fraction(self.soft_clipped_records, self.depth, 1, 5)
+                } else {
+                    below_fraction(self.soft_clipped_records, self.depth, 3, 20)
+                };
+                if left_matches >= distance && right_matches >= distance && sparse_clips {
+                    return true;
+                }
+            }
+        }
+
+        let query_len = node.record.sequence_len();
+        if query_len <= 500 {
+            return false;
+        }
+        let reference_len = node
+            .cigar
+            .iter()
+            .filter(|&&(kind, _)| consumes_reference(kind))
+            .map(|&(_, len)| usize::try_from(len).unwrap())
+            .sum::<usize>();
+        reference_len.abs_diff(query_len) as u128 * query_len as u128 >= 500_000
+    }
+}
+
+fn below_fraction(value: usize, total: usize, numerator: usize, denominator: usize) -> bool {
+    (value as u128 * denominator as u128) < total as u128 * numerator as u128
+}
+
+fn terminal_match_length(cigar: &[(u8, i64)], long_read: bool, reverse: bool) -> (usize, usize) {
+    let mut length = 0;
+    let mut count = 0;
+    let mut visit = |&(kind, len): &(u8, i64)| {
+        if long_read && matches!(kind, HARD_CLIP | SOFT_CLIP) {
+            return true;
+        }
+        if !crate::cigar::is_match(kind) {
+            return false;
+        }
+        length += usize::try_from(len).unwrap();
+        count += 1;
+        true
+    };
+    if reverse {
+        for item in cigar.iter().rev() {
+            if !visit(item) {
+                break;
+            }
+        }
+    } else {
+        for item in cigar {
+            if !visit(item) {
+                break;
+            }
+        }
+    }
+    (length, count)
 }
 
 /// A fallible pileup engine over a validated coordinate-sorted BAM stream.
@@ -343,6 +493,10 @@ impl PileupEngine {
         }
 
         let index = self.nodes.len();
+        let has_indel = cigar
+            .iter()
+            .any(|&(kind, _)| matches!(kind, INSERTION | DELETION | REFERENCE_SKIP));
+        let has_soft_clip = cigar.iter().any(|&(kind, _)| kind == SOFT_CLIP);
         self.nodes.push(Node {
             record,
             source_id,
@@ -351,6 +505,8 @@ impl PileupEngine {
             end,
             cigar,
             state: CigarState::default(),
+            has_indel,
+            has_soft_clip,
             baq_done: false,
         });
         if self.options.adjust_overlaps {

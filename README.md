@@ -55,10 +55,10 @@ insertions, deletions, skips, padding, clipping, strand, head and tail markers,
 and matching, mismatching, insertion-bearing, and deletion-bearing overlapping
 mates.
 
-Default partial-BAQ integration, representative deep-coverage performance, and
-two product-side contract tests remain release gates.
+Product-side partial-BAQ oracle coverage, representative deep-coverage
+performance, and a second product-side contract test remain release gates.
 
 The projection, overlap, and BAQ behavior follows HTSlib 1.24 `bam_plp`,
-`sam_prob_realn`, and `probaln_glocal`, licensed under MIT/Expat. The retained
-notice is in `LICENSES/HTSLIB-MIT.txt`. This crate is licensed under MIT OR
-Apache-2.0.
+bcftools 1.24 `mplp_realn`, and HTSlib 1.24 `sam_prob_realn` and
+`probaln_glocal`, licensed under MIT/Expat. The retained notice is in
+`LICENSES/HTSLIB-MIT.txt`. This crate is licensed under MIT OR Apache-2.0.
