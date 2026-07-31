@@ -44,22 +44,22 @@ engine.drain(consume_column)?;
 Their format, calling, methylation, and CLI policies remain outside this
 foundation.
 
-## Current gate
+## Release contract
 
-The 0.2 API is under consumer integration and is not ready for publication.
-Its unit suite covers complex CIGAR projection, all four FLAG predicate forms,
-sortedness, invalid coordinates and spans, long CIGAR, zero-reference-span
-records, and overlap adjustment. A live test compares text reconstructed from
-the public column API byte-for-byte with samtools 1.24 for matches,
-insertions, deletions, skips, padding, clipping, strand, head and tail markers,
-and matching, mismatching, insertion-bearing, and deletion-bearing overlapping
-mates.
+The 0.2 unit suite covers complex CIGAR projection, all four FLAG predicate
+forms, sortedness, invalid coordinates and spans, long CIGAR,
+zero-reference-span records, and overlap adjustment. A live test compares text
+reconstructed from the public column API byte-for-byte with samtools 1.24 for
+matches, insertions, deletions, skips, padding, clipping, strand, head and tail
+markers, and matching, mismatching, insertion-bearing, and deletion-bearing
+overlapping mates.
 
 `rsomics-call` covers full, overlap-ordered, and indel-triggered partial BAQ
-against bcftools 1.24. The included engine benchmark sustains linear column
-streaming at 30× and 250× synthetic depth with and without the partial-BAQ
-trigger scan. A second product-side contract test remains the 0.2 release
-gate.
+against bcftools 1.24. `rsomics-bam mpileup` supplies the second product
+contract across SAM, BAM, and CRAM, including default and recalculated BAQ,
+mate overlap adjustment, indel text encoding, and uncovered-position modes
+against samtools 1.24. The included engine benchmark covers 30× and 250×
+synthetic depth with and without the partial-BAQ trigger scan.
 
 The projection, overlap, and BAQ behavior follows HTSlib 1.24 `bam_plp`,
 bcftools 1.24 `mplp_realn`, and HTSlib 1.24 `sam_prob_realn` and
