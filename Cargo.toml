@@ -19,3 +19,7 @@ thiserror = "2"
 
 [dev-dependencies]
 rsomics-bamio = { version = "0.2" }
+
+[[bench]]
+name = "engine"
+harness = false

@@ -55,8 +55,11 @@ insertions, deletions, skips, padding, clipping, strand, head and tail markers,
 and matching, mismatching, insertion-bearing, and deletion-bearing overlapping
 mates.
 
-Product-side partial-BAQ oracle coverage, representative deep-coverage
-performance, and a second product-side contract test remain release gates.
+`rsomics-call` covers full, overlap-ordered, and indel-triggered partial BAQ
+against bcftools 1.24. The included engine benchmark sustains linear column
+streaming at 30× and 250× synthetic depth with and without the partial-BAQ
+trigger scan. A second product-side contract test remains the 0.2 release
+gate.
 
 The projection, overlap, and BAQ behavior follows HTSlib 1.24 `bam_plp`,
 bcftools 1.24 `mplp_realn`, and HTSlib 1.24 `sam_prob_realn` and
