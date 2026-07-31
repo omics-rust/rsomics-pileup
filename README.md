@@ -15,9 +15,12 @@ header. Before a mapped record can affect a column, it checks:
 
 Filtering is explicit product policy, but filtered mapped records still pass
 validation and advance the sorted input watermark. The engine can apply the
-HTSlib overlapping-mate quality adjustment. Emitted columns borrow the active
-record arena and reuse projection buffers instead of allocating a second
-record vector at every position.
+HTSlib overlapping-mate quality adjustment. Its reusable BAQ realigner
+calculates standard or extended per-base alignment qualities, converts existing
+`BQ` and `ZQ` tags, and can either store the adjustment or apply it to base
+qualities. Product consumers decide when realignment is triggered. Emitted
+columns borrow the active record arena and reuse projection buffers instead of
+allocating a second record vector at every position.
 
 ```rust
 use rsomics_pileup::{PileupEngine, PileupOptions};
@@ -51,8 +54,10 @@ insertions, deletions, skips, padding, clipping, strand, head and tail markers,
 and matching, mismatching, insertion-bearing, and deletion-bearing overlapping
 mates.
 
-BAQ, representative deep-coverage performance, and two product-side contract
-tests remain release gates.
+Default partial-BAQ integration, representative deep-coverage performance, and
+two product-side contract tests remain release gates.
 
-The projection and overlap behavior follows HTSlib 1.24 `bam_plp`, licensed
-under MIT/Expat. This crate is licensed under MIT OR Apache-2.0.
+The projection, overlap, and BAQ behavior follows HTSlib 1.24 `bam_plp`,
+`sam_prob_realn`, and `probaln_glocal`, licensed under MIT/Expat. The retained
+notice is in `LICENSES/HTSLIB-MIT.txt`. This crate is licensed under MIT OR
+Apache-2.0.

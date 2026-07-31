@@ -566,7 +566,7 @@ impl PileupEngine {
     }
 }
 
-fn decoded_cigar(record: &RawRecord) -> Result<Vec<(u8, i64)>> {
+pub(crate) fn decoded_cigar(record: &RawRecord) -> Result<Vec<(u8, i64)>> {
     let raw = record.cigar_ops().collect::<Vec<_>>();
     let cigar = if is_long_cigar_placeholder(record, &raw) {
         decode_long_cigar(record)?

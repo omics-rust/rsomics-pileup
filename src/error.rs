@@ -16,6 +16,9 @@ pub enum PileupError {
     #[error("invalid BAM record {name:?}: {reason}")]
     InvalidRecord { name: String, reason: String },
 
+    #[error("invalid BAQ data for BAM record {name:?}: {reason}")]
+    InvalidBaq { name: String, reason: String },
+
     #[error("cannot push a record after finishing the pileup stream")]
     Finished,
 

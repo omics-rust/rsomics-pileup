@@ -46,6 +46,15 @@ fn record(spec: RecordSpec<'_>) -> RawRecord {
 }
 
 fn simple(position: i32, cigar: &[(u8, u32)], bases: &[u8]) -> RawRecord {
+    raw_record(position, cigar, bases, &vec![40; bases.len()])
+}
+
+pub(crate) fn raw_record(
+    position: i32,
+    cigar: &[(u8, u32)],
+    bases: &[u8],
+    qualities: &[u8],
+) -> RawRecord {
     record(RecordSpec {
         name: b"read",
         reference_id: 0,
@@ -53,7 +62,7 @@ fn simple(position: i32, cigar: &[(u8, u32)], bases: &[u8]) -> RawRecord {
         flags: 0,
         cigar,
         bases,
-        qualities: &vec![40; bases.len()],
+        qualities,
         mate_reference_id: -1,
         mate_position: -1,
         template_length: 0,
