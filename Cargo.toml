@@ -14,11 +14,11 @@ categories = ["science"]
 keywords = ["bam", "pileup", "bioinformatics", "samtools", "mpileup"]
 
 [dependencies]
-rsomics-bamio = { version = "0.5" }
+rsomics-bamio = { version = "0.6" }
 thiserror = "2"
 
 [dev-dependencies]
-rsomics-bamio = { version = "0.5" }
+rsomics-bamio = { version = "0.6" }
 
 [[bench]]
 name = "engine"

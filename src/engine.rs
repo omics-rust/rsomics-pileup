@@ -829,80 +829,13 @@ impl PileupEngine {
 }
 
 pub(crate) fn decoded_cigar(record: &RawRecord) -> Result<Vec<(u8, i64)>> {
-    let raw = record.cigar_ops().collect::<Vec<_>>();
-    let cigar = if is_long_cigar_placeholder(record, &raw) {
-        decode_long_cigar(record)?
-    } else {
-        raw
-    };
-
-    cigar
+    let cigar = record
+        .decoded_cigar()
+        .map_err(|error| invalid(record, error.to_string()))?;
+    Ok(cigar
         .into_iter()
-        .map(|(kind, len)| {
-            if kind > 8 {
-                return Err(invalid(
-                    record,
-                    format!("unsupported CIGAR operation {kind}"),
-                ));
-            }
-            if len == 0 {
-                return Err(invalid(record, "CIGAR contains a zero-length operation"));
-            }
-            Ok((kind, i64::from(len)))
-        })
-        .collect()
-}
-
-fn is_long_cigar_placeholder(record: &RawRecord, cigar: &[(u8, u32)]) -> bool {
-    cigar.len() == 2
-        && cigar[0] == (SOFT_CLIP, record.sequence_len() as u32)
-        && cigar[1].0 == REFERENCE_SKIP
-        && record.aux_type(*b"CG") == Some(b'B')
-}
-
-fn decode_long_cigar(record: &RawRecord) -> Result<Vec<(u8, u32)>> {
-    let value = record
-        .aux_value(*b"CG")
-        .ok_or_else(|| invalid(record, "CG long-CIGAR field is absent"))?;
-    if value.len() < 5 || value[0] != b'I' {
-        return Err(invalid(record, "CG long-CIGAR field is not a B,I array"));
-    }
-    let count = u32::from_le_bytes(value[1..5].try_into().unwrap()) as usize;
-    if count <= usize::from(u16::MAX) {
-        return Err(invalid(
-            record,
-            "CG long-CIGAR field does not exceed the BAM operation limit",
-        ));
-    }
-    let expected = 5usize
-        .checked_add(
-            count
-                .checked_mul(4)
-                .ok_or_else(|| invalid(record, "CG long-CIGAR length overflows"))?,
-        )
-        .ok_or_else(|| invalid(record, "CG long-CIGAR length overflows"))?;
-    if value.len() != expected {
-        return Err(invalid(record, "CG long-CIGAR field has the wrong length"));
-    }
-
-    let mut cigar = Vec::with_capacity(count);
-    for chunk in value[5..].chunks_exact(4) {
-        let packed = u32::from_le_bytes(chunk.try_into().unwrap());
-        cigar.push(((packed & 0x0f) as u8, packed >> 4));
-    }
-    let reference_span = cigar
-        .iter()
-        .filter(|(kind, _)| consumes_reference(*kind))
-        .map(|(_, len)| u64::from(*len))
-        .sum::<u64>();
-    let placeholder_span = record.cigar_ops().nth(1).unwrap().1;
-    if reference_span != u64::from(placeholder_span) {
-        return Err(invalid(
-            record,
-            "CG long-CIGAR reference span differs from its placeholder",
-        ));
-    }
-    Ok(cigar)
+        .map(|(kind, length)| (kind, i64::from(length)))
+        .collect())
 }
 
 fn invalid(record: &RawRecord, reason: impl Into<String>) -> PileupError {
