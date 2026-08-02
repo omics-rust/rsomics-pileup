@@ -1,6 +1,6 @@
 [package]
 name = "rsomics-pileup"
-version = "0.4.0"
+version = "0.5.0"
 description = "Validated low-allocation pileup columns for rsomics alignment consumers"
 edition = "2024"
 rust-version = "1.91"
@@ -14,11 +14,11 @@ categories = ["science"]
 keywords = ["bam", "pileup", "bioinformatics", "samtools", "mpileup"]
 
 [dependencies]
-rsomics-bamio = { version = "0.4" }
+rsomics-bamio = { version = "0.5" }
 thiserror = "2"
 
 [dev-dependencies]
-rsomics-bamio = { version = "0.4" }
+rsomics-bamio = { version = "0.5" }
 
 [[bench]]
 name = "engine"
