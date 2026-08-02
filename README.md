@@ -11,7 +11,8 @@ header. Before a mapped record can affect a column, it checks:
 - coordinate order across reference sequences and positions;
 - CIGAR operation kinds, lengths, query span, reference span, and reference
   bounds;
-- BAM `CG:B,I` long-CIGAR replacement and its placeholder span.
+- BAM `CG:B,I` long-CIGAR replacement and its placeholder span through the
+  shared `rsomics-bamio` record contract.
 
 Filtering is explicit product policy, but filtered mapped records still pass
 validation and advance the sorted input watermark. The engine can apply the
@@ -46,7 +47,7 @@ foundation.
 
 ## Release contract
 
-The 0.2 unit suite covers complex CIGAR projection, all four FLAG predicate
+The unit suite covers complex CIGAR projection, all four FLAG predicate
 forms, sortedness, invalid coordinates and spans, long CIGAR,
 zero-reference-span records, and overlap adjustment. A live test compares text
 reconstructed from the public column API byte-for-byte with samtools 1.24 for
