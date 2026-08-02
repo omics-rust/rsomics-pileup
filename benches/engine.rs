@@ -8,7 +8,7 @@ const READ_LENGTH: usize = 150;
 const REGION_LENGTH: usize = 100_000;
 
 fn main() -> Result<(), Box<dyn Error>> {
-    let mut arguments = std::env::args().skip(1);
+    let mut arguments = std::env::args().skip(1).filter(|value| value != "--bench");
     let depth = arguments
         .next()
         .map(|value| value.parse())
