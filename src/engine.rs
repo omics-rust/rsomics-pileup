@@ -409,6 +409,7 @@ pub struct PileupEngine {
     reference_lengths: Vec<u64>,
     options: PileupOptions,
     nodes: Vec<Node>,
+    minimum_end: Option<(i32, i64)>,
     state: EngineState,
     cursor: Option<(i32, i64)>,
     last_seen: Option<(i32, i64)>,
@@ -426,6 +427,7 @@ impl PileupEngine {
             reference_lengths: reference_lengths.into_iter().collect(),
             options,
             nodes: Vec::new(),
+            minimum_end: None,
             state: EngineState::Active,
             cursor: None,
             last_seen: None,
@@ -509,6 +511,9 @@ impl PileupEngine {
             has_soft_clip,
             baq_done: false,
         });
+        self.minimum_end = Some(self.minimum_end.map_or((reference_id, end), |minimum| {
+            minimum.min((reference_id, end))
+        }));
         if self.options.adjust_overlaps {
             self.push_overlap(index);
         }
@@ -700,6 +705,22 @@ impl PileupEngine {
     }
 
     fn prune(&mut self, reference_id: i32, position: i64) {
+        if self
+            .minimum_end
+            .is_none_or(|minimum| minimum > (reference_id, position))
+        {
+            return;
+        }
+
+        if self.overlaps.is_empty() {
+            self.nodes.retain(|node| {
+                node.reference_id > reference_id
+                    || (node.reference_id == reference_id && node.end > position)
+            });
+            self.refresh_minimum_end();
+            return;
+        }
+
         let mut remap = Vec::with_capacity(self.nodes.len());
         let mut next = 0;
         for node in &self.nodes {
@@ -724,6 +745,15 @@ impl PileupEngine {
             });
             !entries.is_empty()
         });
+        self.refresh_minimum_end();
+    }
+
+    fn refresh_minimum_end(&mut self) {
+        self.minimum_end = self
+            .nodes
+            .iter()
+            .map(|node| (node.reference_id, node.end))
+            .min();
     }
 
     fn advance_cursor(&mut self) {

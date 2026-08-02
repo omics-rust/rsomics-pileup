@@ -53,6 +53,18 @@ pub(crate) fn resolve(
     state: &mut CigarState,
     position: i64,
 ) -> PileupRead {
+    if cigar.len() == 1 && is_match(cigar[0].0) {
+        return PileupRead {
+            qpos: usize::try_from(position - alignment_start).unwrap(),
+            cigar_index: 0,
+            is_deletion: false,
+            is_reference_skip: false,
+            is_head: position == alignment_start,
+            is_tail: position == alignment_end - 1,
+            indel: 0,
+        };
+    }
+
     if !state.initialized {
         state.reference_start = alignment_start;
         state.query_start = 0;
