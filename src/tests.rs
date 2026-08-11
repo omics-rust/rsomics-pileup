@@ -692,3 +692,56 @@ fn consumer_error_leaves_the_column_pending() {
         .unwrap();
     assert_eq!(positions, [0, 1]);
 }
+
+#[test]
+fn record_state_follows_its_columns_and_is_pruned_with_the_record() {
+    struct State {
+        value: usize,
+        drops: std::rc::Rc<std::cell::Cell<usize>>,
+    }
+
+    impl Drop for State {
+        fn drop(&mut self) {
+            self.drops.set(self.drops.get() + 1);
+        }
+    }
+
+    let drops = std::rc::Rc::new(std::cell::Cell::new(0));
+    let mut engine = PileupEngine::<State>::with_record_state([100], PileupOptions::default());
+    engine
+        .push_with_state(
+            simple(0, &[(MATCH, 2)], b"AA"),
+            State {
+                value: 7,
+                drops: drops.clone(),
+            },
+        )
+        .unwrap();
+    engine
+        .push_with_state(
+            simple(1, &[(MATCH, 2)], b"CC"),
+            State {
+                value: 11,
+                drops: drops.clone(),
+            },
+        )
+        .unwrap();
+    engine.finish().unwrap();
+
+    let mut states = Vec::new();
+    engine
+        .drain(|column| {
+            states.push((
+                column.position(),
+                column
+                    .entries()
+                    .map(|entry| entry.state().value)
+                    .collect::<Vec<_>>(),
+            ));
+            Ok::<_, ()>(())
+        })
+        .unwrap();
+
+    assert_eq!(states, [(0, vec![7]), (1, vec![7, 11]), (2, vec![11])]);
+    assert_eq!(drops.get(), 2);
+}

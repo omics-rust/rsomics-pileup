@@ -41,6 +41,24 @@ engine.finish()?;
 engine.drain(consume_column)?;
 ```
 
+Consumers that derive record-level data once can retain it for the record's
+active lifetime:
+
+```rust
+let mut engine = PileupEngine::<RecordState>::with_record_state(
+    reference_lengths,
+    PileupOptions::default(),
+);
+let state = RecordState::from(&record)?;
+engine.push_with_state(record, state)?;
+engine.drain(|column| {
+    for entry in column.entries() {
+        consume(entry.record(), entry.projection(), entry.state());
+    }
+    Ok::<_, ConsumerError>(())
+})?;
+```
+
 `rsomics-bam`, `rsomics-call`, and `rsomics-methyl` are the named consumers.
 Their format, calling, methylation, and CLI policies remain outside this
 foundation.

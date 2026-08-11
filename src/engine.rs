@@ -72,14 +72,15 @@ pub struct PileupOptions {
     pub maximum_depth_per_source: Option<usize>,
 }
 
-pub(crate) struct Node {
+pub(crate) struct Node<S> {
     pub(crate) record: RawRecord,
+    record_state: S,
     pub(crate) source_id: u32,
     pub(crate) reference_id: i32,
     pub(crate) start: i64,
     pub(crate) end: i64,
     pub(crate) cigar: Vec<(u8, i64)>,
-    pub(crate) state: CigarState,
+    pub(crate) projection_state: CigarState,
     has_indel: bool,
     has_soft_clip: bool,
     baq_done: bool,
@@ -105,27 +106,39 @@ enum EngineState {
 }
 
 /// A record and its projection in one pileup column.
-#[derive(Clone, Copy)]
-pub struct ColumnEntry<'a> {
-    node: &'a Node,
+pub struct ColumnEntry<'a, S = ()> {
+    node: &'a Node<S>,
     projection: &'a PileupRead,
 }
 
-impl<'a> ColumnEntry<'a> {
-    pub fn record(self) -> &'a RawRecord {
+impl<S> Clone for ColumnEntry<'_, S> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<S> Copy for ColumnEntry<'_, S> {}
+
+impl<'a, S> ColumnEntry<'a, S> {
+    pub fn record(&self) -> &'a RawRecord {
         &self.node.record
     }
 
-    pub fn source_id(self) -> u32 {
+    pub fn source_id(&self) -> u32 {
         self.node.source_id
     }
 
-    pub fn projection(self) -> &'a PileupRead {
+    /// Consumer state retained with this record for its active lifetime.
+    pub fn state(&self) -> &'a S {
+        &self.node.record_state
+    }
+
+    pub fn projection(&self) -> &'a PileupRead {
         self.projection
     }
 
     /// The decoded BAM CIGAR, including a `CG:B,I` long CIGAR when present.
-    pub fn cigar(self) -> impl ExactSizeIterator<Item = (u8, u32)> + 'a {
+    pub fn cigar(&self) -> impl ExactSizeIterator<Item = (u8, u32)> + 'a {
         self.node
             .cigar
             .iter()
@@ -134,15 +147,15 @@ impl<'a> ColumnEntry<'a> {
 }
 
 /// A borrowed pileup column.
-pub struct Column<'a> {
+pub struct Column<'a, S = ()> {
     reference_id: i32,
     position: i64,
-    nodes: &'a [Node],
+    nodes: &'a [Node<S>],
     node_indices: &'a [usize],
     projections: &'a [PileupRead],
 }
 
-impl Column<'_> {
+impl<S> Column<'_, S> {
     pub fn reference_id(&self) -> i32 {
         self.reference_id
     }
@@ -159,7 +172,7 @@ impl Column<'_> {
         self.projections.is_empty()
     }
 
-    pub fn entries(&self) -> impl ExactSizeIterator<Item = ColumnEntry<'_>> {
+    pub fn entries(&self) -> impl ExactSizeIterator<Item = ColumnEntry<'_, S>> {
         self.node_indices
             .iter()
             .copied()
@@ -171,20 +184,20 @@ impl Column<'_> {
     }
 }
 
-pub struct ColumnContext<'a> {
+pub struct ColumnContext<'a, S = ()> {
     reference_lengths: &'a [u64],
     reference_id: i32,
     position: i64,
-    nodes: &'a mut [Node],
+    nodes: &'a mut [Node<S>],
     node_indices: &'a [usize],
     projections: &'a [PileupRead],
     baq: &'a mut BaqRealigner,
     baq_reference: &'a mut Vec<u8>,
 }
 
-impl ColumnContext<'_> {
+impl<S> ColumnContext<'_, S> {
     /// Borrow the current column after any requested record preparation.
-    pub fn column(&self) -> Column<'_> {
+    pub fn column(&self) -> Column<'_, S> {
         Column {
             reference_id: self.reference_id,
             position: self.position,
@@ -308,7 +321,7 @@ struct PartialBaqStats {
 }
 
 impl PartialBaqStats {
-    fn new(nodes: &[Node], node_indices: &[usize], projections: &[PileupRead]) -> Self {
+    fn new<S>(nodes: &[Node<S>], node_indices: &[usize], projections: &[PileupRead]) -> Self {
         let mut stats = Self {
             depth: projections.len(),
             indel_records: 0,
@@ -334,7 +347,7 @@ impl PartialBaqStats {
                     || self.indel_records == 1))
     }
 
-    fn skips(&self, node: &Node) -> bool {
+    fn skips<S>(&self, node: &Node<S>) -> bool {
         if self.depth > 15 && node.cigar.len() > 1 {
             let long_read = node.record.sequence_len() > 500;
             let (left_matches, match_ops) = terminal_match_length(&node.cigar, long_read, false);
@@ -405,10 +418,13 @@ fn terminal_match_length(cigar: &[(u8, i64)], long_read: bool, reverse: bool) ->
 }
 
 /// A fallible pileup engine over a validated coordinate-sorted BAM stream.
-pub struct PileupEngine {
+///
+/// `S` is optional consumer state stored once per accepted record and borrowed
+/// through each [`ColumnEntry`] produced for that record.
+pub struct PileupEngine<S = ()> {
     reference_lengths: Vec<u64>,
     options: PileupOptions,
-    nodes: Vec<Node>,
+    nodes: Vec<Node<S>>,
     minimum_end: Option<(i32, i64)>,
     state: EngineState,
     cursor: Option<(i32, i64)>,
@@ -421,8 +437,29 @@ pub struct PileupEngine {
     baq_reference: Vec<u8>,
 }
 
-impl PileupEngine {
+impl PileupEngine<()> {
+    /// Create an engine without consumer record state.
     pub fn new(reference_lengths: impl IntoIterator<Item = u64>, options: PileupOptions) -> Self {
+        Self::with_record_state(reference_lengths, options)
+    }
+
+    /// Validate and push one record.
+    pub fn push(&mut self, record: RawRecord) -> Result<()> {
+        self.push_with_state(record, ())
+    }
+
+    /// Push one record while retaining its input-stream identity.
+    pub fn push_with_source(&mut self, source_id: u32, record: RawRecord) -> Result<()> {
+        self.push_with_source_and_state(source_id, record, ())
+    }
+}
+
+impl<S> PileupEngine<S> {
+    /// Create an engine that retains state of type `S` with each record.
+    pub fn with_record_state(
+        reference_lengths: impl IntoIterator<Item = u64>,
+        options: PileupOptions,
+    ) -> Self {
         Self {
             reference_lengths: reference_lengths.into_iter().collect(),
             options,
@@ -440,14 +477,18 @@ impl PileupEngine {
         }
     }
 
-    /// Validate and push one record. Filtered records still advance the sorted
-    /// input watermark.
-    pub fn push(&mut self, record: RawRecord) -> Result<()> {
-        self.push_with_source(0, record)
+    /// Validate and push one record with its consumer state.
+    pub fn push_with_state(&mut self, record: RawRecord, state: S) -> Result<()> {
+        self.push_with_source_and_state(0, record, state)
     }
 
-    /// Validate and push one record while retaining its input-stream identity.
-    pub fn push_with_source(&mut self, source_id: u32, record: RawRecord) -> Result<()> {
+    /// Push one record with its input identity and consumer state.
+    pub fn push_with_source_and_state(
+        &mut self,
+        source_id: u32,
+        record: RawRecord,
+        state: S,
+    ) -> Result<()> {
         match self.state {
             EngineState::Finished => return Err(PileupError::Finished),
             EngineState::Failed => return Err(PileupError::Failed),
@@ -501,12 +542,13 @@ impl PileupEngine {
         let has_soft_clip = cigar.iter().any(|&(kind, _)| kind == SOFT_CLIP);
         self.nodes.push(Node {
             record,
+            record_state: state,
             source_id,
             reference_id,
             start,
             end,
             cigar,
-            state: CigarState::default(),
+            projection_state: CigarState::default(),
             has_indel,
             has_soft_clip,
             baq_done: false,
@@ -539,7 +581,7 @@ impl PileupEngine {
     /// A callback error leaves the rejected column pending for a later retry.
     pub fn drain<E>(
         &mut self,
-        mut emit: impl FnMut(&Column<'_>) -> std::result::Result<(), E>,
+        mut emit: impl FnMut(&Column<'_, S>) -> std::result::Result<(), E>,
     ) -> std::result::Result<(), E> {
         self.drain_with(|context| emit(&context.column()))
     }
@@ -548,7 +590,7 @@ impl PileupEngine {
     /// before exposing them as a read-only column.
     pub fn drain_with<E>(
         &mut self,
-        mut emit: impl FnMut(&mut ColumnContext<'_>) -> std::result::Result<(), E>,
+        mut emit: impl FnMut(&mut ColumnContext<'_, S>) -> std::result::Result<(), E>,
     ) -> std::result::Result<(), E> {
         while let Some((reference_id, position)) = self.step() {
             let mut context = ColumnContext {
@@ -691,7 +733,7 @@ impl PileupEngine {
                         node.start,
                         node.end,
                         &node.cigar,
-                        &mut node.state,
+                        &mut node.projection_state,
                         position,
                     ));
                 }

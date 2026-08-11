@@ -2,7 +2,7 @@ use crate::cigar::ReferenceCursor;
 use crate::engine::Node;
 use rsomics_bamio::raw::RawRecord;
 
-pub(crate) fn adjust_overlap_qualities(first: &mut Node, second: &mut Node) {
+pub(crate) fn adjust_overlap_qualities<S>(first: &mut Node<S>, second: &mut Node<S>) {
     let first_start = first.start;
     let second_start = second.start;
     let first_record = &mut first.record;
