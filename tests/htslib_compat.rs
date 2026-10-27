@@ -5,7 +5,7 @@ use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rsomics_bamio::raw::{RawRecord, read_record};
-use rsomics_pileup::{ColumnEntry, PileupEngine, PileupOptions};
+use rsomics_pileup::{ColumnEntry, FlagFilter, PileupEngine, PileupOptions, RecordFilter};
 
 const BASES: &[u8; 16] = b"=ACMGRSVTWYHKDBN";
 
@@ -46,7 +46,7 @@ fn columns_match_samtools_1_24() {
         String::from_utf8_lossy(&without_overlaps.stderr)
     );
 
-    let actual = project_bam(&bam, false);
+    let actual = project_bam(&bam, false, RecordFilter::default());
     assert_eq!(
         String::from_utf8(actual).unwrap(),
         String::from_utf8(without_overlaps.stdout).unwrap()
@@ -62,15 +62,41 @@ fn columns_match_samtools_1_24() {
         "{}",
         String::from_utf8_lossy(&with_overlaps.stderr)
     );
-    let actual = project_bam(&bam, true);
+    let actual = project_bam(&bam, true, RecordFilter::default());
     assert_eq!(
         String::from_utf8(actual).unwrap(),
         String::from_utf8(with_overlaps.stdout).unwrap()
     );
+    let filtered_overlaps = Command::new("samtools")
+        .args(["mpileup", "-B", "-Q", "0", "-d", "0", "--ff", "0x704"])
+        .arg(&bam)
+        .output()
+        .unwrap();
+    assert!(
+        filtered_overlaps.status.success(),
+        "{}",
+        String::from_utf8_lossy(&filtered_overlaps.stderr)
+    );
+    let actual = project_bam(
+        &bam,
+        true,
+        RecordFilter {
+            flags: FlagFilter {
+                skip_any_set: 0x704,
+                ..FlagFilter::default()
+            },
+            include_anomalous_pairs: false,
+            ..RecordFilter::default()
+        },
+    );
+    assert_eq!(
+        String::from_utf8(actual).unwrap(),
+        String::from_utf8(filtered_overlaps.stdout).unwrap()
+    );
     std::fs::remove_dir_all(scratch).unwrap();
 }
 
-fn project_bam(path: &Path, adjust_overlaps: bool) -> Vec<u8> {
+fn project_bam(path: &Path, adjust_overlaps: bool, filter: RecordFilter) -> Vec<u8> {
     let mut reader = rsomics_bamio::open_with_workers(path, NonZeroUsize::MIN).unwrap();
     let header = reader.read_header().unwrap();
     let reference_names = header
@@ -86,6 +112,7 @@ fn project_bam(path: &Path, adjust_overlaps: bool) -> Vec<u8> {
     let mut engine = PileupEngine::new(
         reference_lengths,
         PileupOptions {
+            filter,
             adjust_overlaps,
             ..PileupOptions::default()
         },

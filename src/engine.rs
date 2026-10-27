@@ -429,6 +429,7 @@ pub struct PileupEngine<S = ()> {
     state: EngineState,
     cursor: Option<(i32, i64)>,
     last_seen: Option<(i32, i64)>,
+    emission_watermark: Option<(i32, i64)>,
     overlaps: HashMap<u32, HashMap<Vec<u8>, usize>>,
     source_depths: HashMap<u32, SourceDepth>,
     column_indices: Vec<usize>,
@@ -468,6 +469,7 @@ impl<S> PileupEngine<S> {
             state: EngineState::Active,
             cursor: None,
             last_seen: None,
+            emission_watermark: None,
             overlaps: HashMap::new(),
             source_depths: HashMap::new(),
             column_indices: Vec::new(),
@@ -533,6 +535,7 @@ impl<S> PileupEngine<S> {
             self.remove_overlap(source_id, &record);
             return Ok(());
         }
+        self.emission_watermark = Some((reference_id, start));
 
         if self.nodes.is_empty() {
             self.cursor = Some((reference_id, start));
@@ -579,7 +582,7 @@ impl<S> PileupEngine<S> {
         }
     }
 
-    /// Emit every column made safe by the current input watermark.
+    /// Emit every column made safe by the admitted-record watermark.
     ///
     /// A callback error leaves the rejected column pending for a later retry.
     pub fn drain<E>(
@@ -715,7 +718,7 @@ impl<S> PileupEngine<S> {
             }
             let can_emit = self.state == EngineState::Finished
                 || self
-                    .last_seen
+                    .emission_watermark
                     .is_some_and(|watermark| watermark > (reference_id, position));
             if !can_emit {
                 return None;
@@ -771,6 +774,13 @@ impl<S> PileupEngine<S> {
         for node in &self.nodes {
             let ended = node.reference_id < reference_id
                 || (node.reference_id == reference_id && node.end <= position);
+            if ended
+                && node.record.flags() & FLAG_PROPER_PAIR != 0
+                && let Some(entries) = self.overlaps.get_mut(&node.source_id)
+            {
+                // HTSlib expires by name even when a newer node owns the pending entry.
+                entries.remove(node.record.name());
+            }
             remap.push((!ended).then(|| {
                 let index = next;
                 next += 1;

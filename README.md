@@ -14,8 +14,9 @@ header. Before a mapped record can affect a column, it checks:
 - BAM `CG:B,I` long-CIGAR replacement and its placeholder span through the
   shared `rsomics-bamio` record contract.
 
-Filtering is explicit product policy, but filtered mapped records still pass
-validation and advance the sorted input watermark. The engine can apply the
+Filtering is explicit product policy. Filtered mapped records still pass
+validation and sorted-order checks, but only admitted records advance column
+emission and overlap-cache expiry. The engine can apply the
 HTSlib overlapping-mate quality adjustment. Its reusable BAQ realigner
 calculates standard or extended per-base alignment qualities, converts existing
 `BQ` and `ZQ` tags, and can either store the adjustment or apply it to base
@@ -72,6 +73,9 @@ reconstructed from the public column API byte-for-byte with samtools 1.24 for
 matches, insertions, deletions, skips, padding, clipping, strand, head and tail
 markers, and matching, mismatching, insertion-bearing, and deletion-bearing
 overlapping mates.
+
+Overlap expiry follows HTSlib's read-name-keyed cache, including repeated
+proper alignments whose older record expires while a newer mate is pending.
 
 `rsomics-call` covers full, overlap-ordered, and indel-triggered partial BAQ
 against bcftools 1.24. `rsomics-bam mpileup` supplies the second product

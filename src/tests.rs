@@ -609,6 +609,109 @@ fn filtered_same_name_alignment_preserves_pending_mate_overlap() {
 }
 
 #[test]
+fn expired_same_name_alignment_expires_the_pending_overlap() {
+    let mut engine = PileupEngine::new(
+        [100],
+        PileupOptions {
+            adjust_overlaps: true,
+            ..PileupOptions::default()
+        },
+    );
+    let mut depth = None;
+    let mut emit = |column: &crate::Column<'_>| {
+        if column.position() == 50 {
+            depth = Some(
+                column
+                    .entries()
+                    .filter(|entry| entry.record().quality_scores()[entry.projection().qpos] >= 13)
+                    .count(),
+            );
+        }
+        Ok::<_, ()>(())
+    };
+    for (position, flags, mate_position) in [
+        (0, 147, 5),
+        (5, 99, 0),
+        (20, 147, 25),
+        (25, 99, 20),
+        (40, 147, 45),
+        (45, 99, 40),
+    ] {
+        engine
+            .push(record(RecordSpec {
+                name: b"repeated",
+                reference_id: 0,
+                position,
+                flags,
+                cigar: &[(MATCH, 36)],
+                bases: &[b'A'; 36],
+                qualities: &[40; 36],
+                mate_reference_id: 0,
+                mate_position,
+                template_length: 0,
+            }))
+            .unwrap();
+        engine.drain(&mut emit).unwrap();
+    }
+    engine.finish().unwrap();
+    engine.drain(emit).unwrap();
+    assert_eq!(depth, Some(3));
+}
+
+#[test]
+fn filtered_alignment_does_not_advance_pending_mate_expiry() {
+    let mut engine = PileupEngine::new(
+        [100],
+        PileupOptions {
+            filter: RecordFilter {
+                include_anomalous_pairs: false,
+                ..RecordFilter::default()
+            },
+            adjust_overlaps: true,
+            ..PileupOptions::default()
+        },
+    );
+    let mut depth = None;
+    let mut emit = |column: &crate::Column<'_>| {
+        if column.position() == 50 {
+            depth = Some(
+                column
+                    .entries()
+                    .filter(|entry| entry.record().quality_scores()[entry.projection().qpos] >= 13)
+                    .count(),
+            );
+        }
+        Ok::<_, ()>(())
+    };
+    for (position, flags, mate_position) in [
+        (0, 147, 5),
+        (5, 99, 0),
+        (20, 147, 45),
+        (40, 97, 20),
+        (45, 99, 20),
+    ] {
+        engine
+            .push(record(RecordSpec {
+                name: b"repeated",
+                reference_id: 0,
+                position,
+                flags,
+                cigar: &[(MATCH, 36)],
+                bases: &[b'A'; 36],
+                qualities: &[40; 36],
+                mate_reference_id: 0,
+                mate_position,
+                template_length: 0,
+            }))
+            .unwrap();
+        engine.drain(&mut emit).unwrap();
+    }
+    engine.finish().unwrap();
+    engine.drain(emit).unwrap();
+    assert_eq!(depth, Some(1));
+}
+
+#[test]
 fn source_identity_prevents_cross_input_mate_pairing() {
     let first = record(RecordSpec {
         name: b"pair",
