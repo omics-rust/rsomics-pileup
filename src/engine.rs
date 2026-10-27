@@ -522,8 +522,11 @@ impl<S> PileupEngine<S> {
         }
         self.last_seen = Some((reference_id, start));
 
-        if self.options.filter.rejects(&record) || end == start {
+        if end == start {
             self.remove_overlap(source_id, &record);
+            return Ok(());
+        }
+        if self.options.filter.rejects(&record) {
             return Ok(());
         }
         if self.at_source_depth_limit(source_id, reference_id, start, end) {

@@ -29,10 +29,48 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
+      - name: Prepare hosted build storage
+        shell: bash
+        run: |
+          set -euo pipefail
+          export CARGO_HOME="$RUNNER_TEMP/cargo-home"
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/cargo-target"
+          export RUSTUP_HOME="$RUNNER_TEMP/rustup-home"
+          export TMPDIR="$RUNNER_TEMP/scratch"
+          mkdir -p "$CARGO_HOME" "$CARGO_TARGET_DIR" "$RUSTUP_HOME" "$TMPDIR"
+          printf 'CARGO_HOME=%s\nCARGO_TARGET_DIR=%s\nRUSTUP_HOME=%s\nTMPDIR=%s\n' \
+            "$CARGO_HOME" "$CARGO_TARGET_DIR" "$RUSTUP_HOME" "$TMPDIR" >> "$GITHUB_ENV"
+          python3 -B - <<'PY'
+          import json, os, shutil
+          from pathlib import Path
+          runner = Path(os.environ['RUNNER_TEMP']).resolve(strict=True)
+          paths = {key: Path(os.environ[key]).resolve(strict=True) for key in
+                   ('CARGO_HOME', 'CARGO_TARGET_DIR', 'RUSTUP_HOME', 'TMPDIR')}
+          assert all(path.is_relative_to(runner) for path in paths.values())
+          usage = shutil.disk_usage(runner)
+          assert usage.free > 2 * 2**30, 'insufficient build storage'
+          print(json.dumps(dict(paths={key: str(value) for key, value in paths.items()}, disk_free=usage.free)))
+          PY
+
       - name: Install Rust 1.91
         uses: dtolnay/rust-toolchain@1.91.0
         with:
           components: clippy,rustfmt
+
+      - name: Verify resolved build target and dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo metadata --format-version 1 > "$RUNNER_TEMP/pileup-metadata.json"
+          python3 -B - <<'PY'
+          import json, os
+          from pathlib import Path
+          metadata = json.loads((Path(os.environ['RUNNER_TEMP']) / 'pileup-metadata.json').read_text())
+          assert Path(metadata['target_directory']).resolve() == Path(os.environ['CARGO_TARGET_DIR']).resolve()
+          PY
+          rustc -Vv
+          cargo -V
+          shasum -a 256 Cargo.lock
 
       - name: Format
         if: matrix.target == 'linux-x86_64'
@@ -40,17 +78,17 @@ jobs:
 
       - name: Strict Clippy
         if: matrix.target == 'linux-x86_64'
-        run: cargo clippy --all-targets --all-features -- -D warnings
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
 
       - name: Test debug
-        run: cargo test --all-features
+        run: cargo test --locked --all-features
 
       - name: Test release
-        run: cargo test --release --all-features
+        run: cargo test --release --locked --all-features
 
       - name: Verify package
         if: matrix.target == 'linux-x86_64'
-        run: cargo package
+        run: cargo package --locked
 
       - name: Install samtools oracle dependencies
         if: matrix.target == 'linux-x86_64'
@@ -81,4 +119,4 @@ jobs:
 
       - name: Test compatibility oracle
         if: matrix.target == 'linux-x86_64'
-        run: cargo test --test htslib_compat
+        run: cargo test --locked --test htslib_compat
