@@ -559,53 +559,57 @@ fn overlapping_mates_keep_one_combined_quality() {
 
 #[test]
 fn filtered_same_name_alignment_preserves_pending_mate_overlap() {
-    let mut engine = PileupEngine::new(
-        [100],
-        PileupOptions {
-            filter: RecordFilter {
-                include_anomalous_pairs: false,
-                ..RecordFilter::default()
+    for filtered_flags in [97, 0x4] {
+        let mut engine = PileupEngine::new(
+            [100],
+            PileupOptions {
+                filter: RecordFilter {
+                    include_anomalous_pairs: false,
+                    ..RecordFilter::default()
+                },
+                adjust_overlaps: true,
+                ..PileupOptions::default()
             },
-            adjust_overlaps: true,
-            ..PileupOptions::default()
-        },
-    );
-    let mut overlap_qualities = Vec::new();
-    let mut emit = |column: &crate::Column<'_>| {
-        if (10..36).contains(&column.position()) {
-            overlap_qualities.push(
-                column
-                    .entries()
-                    .map(|entry| entry.record().quality_scores()[entry.projection().qpos])
-                    .filter(|&quality| quality >= 13)
-                    .collect::<Vec<_>>(),
-            );
+        );
+        let mut overlap_qualities = Vec::new();
+        let mut emit = |column: &crate::Column<'_>| {
+            if (10..36).contains(&column.position()) {
+                overlap_qualities.push(
+                    column
+                        .entries()
+                        .map(|entry| entry.record().quality_scores()[entry.projection().qpos])
+                        .filter(|&quality| quality >= 13)
+                        .collect::<Vec<_>>(),
+                );
+            }
+            Ok::<_, ()>(())
+        };
+        for (position, flags, mate_position, template_length) in [
+            (0, 99, 10, 46),
+            (5, filtered_flags, 10, 41),
+            (10, 147, 0, -46),
+        ] {
+            engine
+                .push(record(RecordSpec {
+                    name: b"pair",
+                    reference_id: 0,
+                    position,
+                    flags,
+                    cigar: &[(MATCH, 36)],
+                    bases: &[b'A'; 36],
+                    qualities: &[8; 36],
+                    mate_reference_id: 0,
+                    mate_position,
+                    template_length,
+                }))
+                .unwrap();
+            engine.drain(&mut emit).unwrap();
         }
-        Ok::<_, ()>(())
-    };
-    for (position, flags, mate_position, template_length) in
-        [(0, 99, 10, 46), (5, 97, 10, 41), (10, 147, 0, -46)]
-    {
-        engine
-            .push(record(RecordSpec {
-                name: b"pair",
-                reference_id: 0,
-                position,
-                flags,
-                cigar: &[(MATCH, 36)],
-                bases: &[b'A'; 36],
-                qualities: &[8; 36],
-                mate_reference_id: 0,
-                mate_position,
-                template_length,
-            }))
-            .unwrap();
-        engine.drain(&mut emit).unwrap();
-    }
-    engine.finish().unwrap();
-    engine.drain(emit).unwrap();
+        engine.finish().unwrap();
+        engine.drain(emit).unwrap();
 
-    assert_eq!(overlap_qualities, vec![vec![16]; 26]);
+        assert_eq!(overlap_qualities, vec![vec![16]; 26]);
+    }
 }
 
 #[test]

@@ -833,6 +833,8 @@ impl<S> PileupEngine<S> {
 
     fn remove_overlap(&mut self, source_id: u32, record: &RawRecord) {
         if self.options.adjust_overlaps
+            && record.flags() & FLAG_UNMAPPED == 0
+            && record.flags() & FLAG_PROPER_PAIR != 0
             && let Some(entries) = self.overlaps.get_mut(&source_id)
         {
             entries.remove(record.name());
